@@ -1,238 +1,178 @@
 # -*- coding: utf-8 -*-
 """
-Telegram LLM Client - чат-бот с поддержкой памяти о собеседниках.
+Консольный клиент поверх того же движка, что и веб-интерфейс.
 
-Особенности:
-- Батчинг быстрых сообщений (debounce 15 сек)
-- Долгосрочная память о каждом собеседнике (MEMORY.md)
-- Поддержка Gemini (с function calling) и KoboldCPP
+    python telegram_llm_client.py
+
+Провайдер, системный промпт, пауза перед ответом и память берутся из общей
+конфигурации (data/config.json) — той же, что правится в веб-интерфейсе.
+Для большинства задач удобнее веб: uvicorn app.main:app --reload
 """
 
-import os
-import sys
+from __future__ import annotations
+
 import asyncio
-from dotenv import load_dotenv
-from telethon import TelegramClient, events
-from telethon.sessions import StringSession
-from telethon.tl.types import User
+import sys
+from getpass import getpass
 
-# Модули
-from modules.config import MAX_HISTORY, DEBOUNCE_SECONDS
-from modules.message_batcher import MessageBatcher
-from modules.llm_provider import GeminiProvider, KoboldProvider
-
-load_dotenv()
-
-API_ID = os.getenv("TELEGRAM_API_ID")
-API_HASH = os.getenv("TELEGRAM_API_HASH")
-SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING")
-SESSION_NAME = os.getenv("TELEGRAM_SESSION_NAME", "anon")
-
-if not API_ID or not API_HASH:
-    print("Error: TELEGRAM_API_ID or TELEGRAM_API_HASH not found in .env")
-    sys.exit(1)
-
-API_ID = int(API_ID)
+from app.config import store
+from app.engine import engine
+from app.hub import hub
+from app.telegram_service import TelegramError, entity_key, entity_title, telegram
 
 
-async def get_target_chat(client: TelegramClient):
-    """Интерактивный выбор чата для мониторинга."""
+async def ask(prompt: str) -> str:
+    """input() без блокировки цикла событий."""
+    return (await asyncio.get_running_loop().run_in_executor(None, input, prompt)).strip()
+
+
+async def ensure_login() -> None:
+    status = telegram.status()
+    if not status["configured"]:
+        print("Ошибка: в .env нет TELEGRAM_API_ID / TELEGRAM_API_HASH")
+        sys.exit(1)
+    if status["authorized"]:
+        return
+
+    print("\n--- Вход в Telegram ---")
+    phone = await ask("Номер телефона: ")
+    await telegram.send_code(phone)
+    code = await ask("Код из Telegram: ")
+    result = await telegram.sign_in(code=code)
+    if result.get("password_required"):
+        password = await asyncio.get_running_loop().run_in_executor(
+            None, getpass, "Пароль двухфакторной защиты: "
+        )
+        result = await telegram.sign_in(password=password)
+    if result.get("session_string"):
+        print(f"\nНовая строка сессии (положите в .env):\n{result['session_string']}\n")
+
+
+async def choose_chat():
     while True:
         print("\n--- Выбор чата ---")
-        print("1. Показать последние приватные чаты")
+        print("1. Список последних диалогов")
         print("2. Ввести username/ID вручную")
         print("q. Выход")
-        
-        choice = input("Выбор: ").strip().lower()
-        
-        if choice == 'q':
+        choice = (await ask("Выбор: ")).lower()
+
+        if choice == "q":
             sys.exit(0)
-            
-        if choice == '1':
-            print("\nЗагрузка чатов...")
-            dialogs = await client.get_dialogs(limit=15)
-            users = [d for d in dialogs if isinstance(d.entity, User) and not d.entity.bot]
-            
-            for i, d in enumerate(users):
-                name = f"{d.entity.first_name} {d.entity.last_name or ''}".strip()
-                username = f"(@{d.entity.username})" if d.entity.username else ""
-                print(f"{i+1}. {name} {username} [ID: {d.entity.id}]")
-            
-            sel = input("\nВыберите номер (или 'b' назад): ")
-            if sel.lower() == 'b':
+
+        if choice == "1":
+            dialogs = await telegram.dialogs(limit=20)
+            if not dialogs:
+                print("Диалогов не найдено.")
                 continue
-                
-            try:
-                idx = int(sel) - 1
-                if 0 <= idx < len(users):
-                    return users[idx].entity
-            except ValueError:
-                pass
+            for index, dialog in enumerate(dialogs, 1):
+                unread = f" [{dialog['unread_count']}]" if dialog["unread_count"] else ""
+                print(f"{index}. {dialog['title']}{unread} ({dialog['type']}, {dialog['id']})")
+            selection = await ask("\nНомер (или 'b' назад): ")
+            if selection.lower() == "b":
+                continue
+            if selection.isdigit() and 1 <= int(selection) <= len(dialogs):
+                return await telegram.resolve(dialogs[int(selection) - 1]["id"])
             print("Неверный выбор.")
 
-        elif choice == '2':
-            target = input("Введите username (@user) или ID: ").strip()
+        elif choice == "2":
+            target = await ask("Username (@user) или ID: ")
             if not target:
                 continue
-            
             try:
-                if target.lstrip('-').isdigit():
-                    target = int(target)
-                print(f"Поиск {target}...")
-                return await client.get_entity(target)
-            except Exception as e:
-                print(f"Ошибка: {e}")
-
-
-async def main():
-    print("Инициализация Telegram клиента...")
-    
-    if SESSION_STRING:
-        client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-    else:
-        client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
-    
-    await client.start()
-    
-    me = await client.get_me()
-    print(f"Вход выполнен: {me.first_name} (@{me.username})")
-    
-    # Выбор чата
-    target_entity = await get_target_chat(client)
-    target_name = getattr(target_entity, 'first_name', getattr(target_entity, 'title', 'Unknown'))
-    target_id = target_entity.id
-    print(f"\nВыбран чат: {target_name} (ID: {target_id})")
-    
-    # Режим работы
-    auto_input = input("Включить автоматический режим? [y/N]: ").strip().lower()
-    auto_mode = auto_input == 'y'
-    if auto_mode:
-        print("⚠️  ВНИМАНИЕ: Автоматический режим. Сообщения отправляются без подтверждения.")
-    
-    # Выбор LLM провайдера
-    print("\n--- Выбор LLM ---")
-    print("1. KoboldCPP (локальный)")
-    print("2. Google Gemini")
-    llm_choice = input("Выбор [1/2]: ").strip()
-    
-    if llm_choice == '2':
-        gemini_api_key = os.getenv("GEMINI_API_KEY")
-        if not gemini_api_key:
-            gemini_api_key = input("Введите Gemini API Key: ").strip()
-            if not gemini_api_key:
-                print("Error: API Key обязателен.")
-                await client.disconnect()
-                return
-        llm = GeminiProvider(gemini_api_key)
-        provider_name = "Gemini"
-    else:
-        llm = KoboldProvider()
-        provider_name = "KoboldCPP"
-    
-    print(f"\n🤖 Провайдер: {provider_name}")
-    print(f"⏱️  Debounce: {DEBOUNCE_SECONDS} сек")
-    print(f"📝 Память: memories/{target_id}_MEMORY.md")
-    print("Нажмите Ctrl+C для остановки.\n")
-    
-    # === Контекст ===
-    context_history = []  # [{id, role, text}]
-    seen_message_ids = set()
-    
-    def add_to_history(msg_id: int, role: str, text: str):
-        if msg_id in seen_message_ids or not text:
-            return
-        
-        clean_text = text.replace("\n", " ").strip()
-        if not clean_text:
-            return
-            
-        context_history.append({"id": msg_id, "role": role, "text": clean_text})
-        seen_message_ids.add(msg_id)
-        
-        # Ограничиваем размер
-        while len(context_history) > MAX_HISTORY:
-            oldest = context_history.pop(0)
-            seen_message_ids.discard(oldest["id"])
-    
-    # Загрузка начального контекста
-    print(f"Загрузка последних {MAX_HISTORY} сообщений...")
-    initial_msgs = await client.get_messages(target_entity, limit=MAX_HISTORY)
-    for msg in reversed(initial_msgs):
-        if msg.text:
-            role = "model" if msg.out else "user"
-            add_to_history(msg.id, role, msg.text)
-    print(f"Загружено {len(context_history)} сообщений в контекст.")
-    
-    # === Обработка батча ===
-    async def on_batch_ready(last_msg_id: int, combined_text: str, count: int):
-        """Callback когда батч сообщений готов к обработке."""
-        print(f"\n📦 Обработка батча из {count} сообщений...")
-        
-        # Добавляем объединённый текст в историю
-        add_to_history(last_msg_id, "user", combined_text)
-        
-        # Генерируем ответ
-        print("🤔 Генерация ответа...")
-        generated_text = await llm.generate(context_history, target_id, target_name)
-        
-        if not generated_text:
-            print("❌ Не удалось сгенерировать ответ")
-            return
-        
-        print(f"\n💬 Ответ:\n{generated_text}")
-        print("-" * 40)
-        
-        if auto_mode:
-            print("✅ Отправка...")
-            sent_msg = await client.send_message(target_entity, generated_text)
-            add_to_history(sent_msg.id, "model", generated_text)
-            print("Отправлено!")
+                return await telegram.resolve(target)
+            except TelegramError as exc:
+                print(f"Ошибка: {exc}")
         else:
-            while True:
-                action = await asyncio.get_running_loop().run_in_executor(
-                    None, input, "Действие [ (S)отправить / (E)редактировать / (I)гнорировать ]: "
-                )
-                action = action.lower().strip()
-                
-                if action in ('s', 'send', ''):
-                    print("Отправка...")
-                    sent_msg = await client.send_message(target_entity, generated_text)
-                    add_to_history(sent_msg.id, "model", generated_text)
-                    print("Отправлено!")
-                    break
-                elif action in ('e', 'edit'):
-                    new_text = await asyncio.get_running_loop().run_in_executor(
-                        None, input, "Новый текст: "
-                    )
-                    if new_text.strip():
-                        generated_text = new_text.strip()
-                        print(f"Новый текст: {generated_text}")
-                elif action in ('i', 'ignore', 'skip'):
-                    print("Пропущено.")
-                    break
-    
-    # Создаём батчер
-    batcher = MessageBatcher(on_batch_ready)
-    
-    # === Event Handler ===
-    @client.on(events.NewMessage(chats=target_entity))
-    async def handler(event):
-        # Пропускаем уже виденные
-        if event.message.id in seen_message_ids:
+            print("Неверный выбор.")
+
+
+async def handle_suggestion(suggestion: dict, auto: bool) -> None:
+    print(f"\n💬 Ответ ({suggestion['model']}, {suggestion['latency_ms']} мс):\n{suggestion['text']}")
+    print("-" * 40)
+
+    if auto:
+        return  # в авто-режиме движок отправит сам
+
+    text = suggestion["text"]
+    while True:
+        action = (await ask("[ (S)отправить / (E)редактировать / (I)гнорировать ]: ")).lower()
+        if action in ("s", "send", ""):
+            try:
+                await engine.approve(suggestion["id"], text=text)
+                print("Отправлено.")
+            except Exception as exc:
+                print(f"Не отправлено: {exc}")
             return
-        
-        # Наши сообщения добавляем в историю, но не обрабатываем
-        if event.out:
-            add_to_history(event.message.id, "model", event.message.text)
+        if action in ("e", "edit"):
+            new_text = await ask("Новый текст: ")
+            if new_text:
+                text = new_text
+                print(f"Новый текст: {text}")
+            continue
+        if action in ("i", "ignore", "skip"):
+            engine.discard(suggestion["id"])
+            print("Пропущено.")
             return
-        
-        # Входящее сообщение — добавляем в батчер
-        print(f"\n📬 Сообщение от {target_name}: {event.message.text[:50]}...")
-        await batcher.add_message(event.message.id, event.message.text)
-    
-    # Запуск
-    await client.run_until_disconnected()
+        print("Не понял. Введите S, E или I.")
+
+
+async def main() -> None:
+    print("Подключение к Telegram…")
+    await telegram.start()
+    await ensure_login()
+    print(f"Вход выполнен: {telegram.me['title']}")
+
+    entity = await choose_chat()
+    chat_key = entity_key(entity)
+    title = entity_title(entity)
+    print(f"\nВыбран чат: {title} ({chat_key})")
+
+    auto = (await ask("Автоматический режим (ответы без подтверждения)? [y/N]: ")).lower() == "y"
+    if auto:
+        print("⚠️  Сообщения будут отправляться без подтверждения.")
+
+    # Режим только на время сессии — конфиг на диске не трогаем.
+    store.config.chats[chat_key] = store.config.chat(chat_key).model_copy(
+        update={"mode": "auto" if auto else "suggest", "title": title}
+    )
+
+    config = store.config
+    provider = config.provider()
+    print(f"\n🤖 Провайдер: {provider.label} → {provider.model}")
+    print(f"⏱️  Пауза перед ответом: {config.debounce_seconds} с")
+    print(f"📝 Память: data/memories/{chat_key}.md")
+    print("Ctrl+C — выход.\n")
+
+    telegram.on_message(engine.handle_incoming)
+    queue = hub.subscribe()
+
+    try:
+        while True:
+            event = await queue.get()
+            payload = event["data"] or {}
+            if payload.get("chat_id") != chat_key:
+                continue
+
+            if event["type"] == "message" and not payload.get("out"):
+                print(f"\n📬 {payload['sender_name']}: {payload.get('text') or '[вложение]'}")
+            elif event["type"] == "batch.waiting":
+                print(f"⏳ Жду {payload['seconds']} с…")
+            elif event["type"] == "generating":
+                print("🤔 Генерирую ответ…")
+            elif event["type"] == "suggestion":
+                await handle_suggestion(payload, auto)
+            elif event["type"] == "error":
+                print(f"❌ {payload['message']}")
+            elif event["type"] == "memory.updated" and payload.get("facts"):
+                print(f"💾 Запомнил: {'; '.join(payload['facts'])}")
+    finally:
+        hub.unsubscribe(queue)
+        await engine.shutdown()
+        await telegram.stop()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nОстановлено.")
