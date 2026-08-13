@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Telegram LLM Bridge</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🤖</text></svg>">
+</head>
+<body>
+
+<div id="app" class="app hidden">
+  <header class="topbar">
+    <div class="brand">🤖 Telegram LLM Bridge</div>
+    <div class="topbar-right">
+      <span id="tg-status" class="pill pill-muted">Telegram: …</span>
+      <label class="provider-switch">
+        <span>LLM</span>
+        <select id="provider-select"></select>
+      </label>
+      <button id="btn-test" class="btn btn-ghost" title="Проверить подключение к LLM">Проверить</button>
+      <button id="btn-settings" class="btn btn-ghost">Настройки</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-head">
+        <input id="chat-search" type="search" placeholder="Поиск чата…" autocomplete="off">
+        <button id="btn-refresh-chats" class="btn btn-icon" title="Обновить список">⟳</button>
+      </div>
+      <div id="chat-list" class="chat-list"></div>
+    </aside>
+
+    <section class="chat-pane">
+      <div id="chat-empty" class="empty-state">
+        <div class="empty-icon">💬</div>
+        <p>Выберите чат слева</p>
+      </div>
+
+      <div id="chat-view" class="chat-view hidden">
+        <div class="chat-head">
+          <div>
+            <div id="chat-title" class="chat-title"></div>
+            <div id="chat-subtitle" class="chat-subtitle"></div>
+          </div>
+          <div class="chat-actions">
+            <label class="mode-switch">
+              <span>Режим</span>
+              <select id="mode-select">
+                <option value="off">Выключен</option>
+                <option value="suggest">Подсказки</option>
+                <option value="auto">Авто</option>
+              </select>
+            </label>
+            <button id="btn-memory" class="btn btn-ghost">Память</button>
+          </div>
+        </div>
+
+        <div id="messages" class="messages"></div>
+
+        <div id="suggestion-box" class="suggestion hidden">
+          <div class="suggestion-head">
+            <span class="pill pill-accent">Предложенный ответ</span>
+            <span id="suggestion-meta" class="muted"></span>
+          </div>
+          <textarea id="suggestion-text" rows="3"></textarea>
+          <div class="suggestion-actions">
+            <button id="btn-send-suggestion" class="btn btn-primary">Отправить</button>
+            <button id="btn-regenerate" class="btn">Перегенерировать</button>
+            <button id="btn-discard" class="btn btn-ghost">Отклонить</button>
+          </div>
+        </div>
+
+        <div class="composer">
+          <textarea id="composer-text" rows="2" placeholder="Сообщение… (Enter — отправить, Shift+Enter — перенос)"></textarea>
+          <div class="composer-actions">
+            <button id="btn-generate" class="btn">Сгенерировать</button>
+            <button id="btn-send" class="btn btn-primary">Отправить</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Экран входа -->
+<div id="login" class="overlay hidden">
+  <div class="card">
+    <h2>Вход в Telegram</h2>
+    <p id="login-hint" class="muted">Введите номер телефона — Telegram пришлёт код в приложение.</p>
+    <div id="login-step-phone" class="form-row">
+      <input id="login-phone" type="tel" placeholder="+79991234567" autocomplete="tel">
+      <button id="btn-send-code" class="btn btn-primary">Получить код</button>
+    </div>
+    <div id="login-step-code" class="form-row hidden">
+      <input id="login-code" type="text" inputmode="numeric" placeholder="Код из Telegram">
+      <button id="btn-sign-in" class="btn btn-primary">Войти</button>
+    </div>
+    <div id="login-step-password" class="form-row hidden">
+      <input id="login-password" type="password" placeholder="Пароль двухфакторной защиты">
+      <button id="btn-sign-in-2fa" class="btn btn-primary">Подтвердить</button>
+    </div>
+    <p id="login-error" class="error hidden"></p>
+  </div>
+</div>
+
+<!-- Не настроен .env -->
+<div id="not-configured" class="overlay hidden">
+  <div class="card">
+    <h2>Не заполнен .env</h2>
+    <p class="muted">Укажите <code>TELEGRAM_API_ID</code> и <code>TELEGRAM_API_HASH</code> (получить на
+      <a href="https://my.telegram.org/apps" target="_blank" rel="noreferrer">my.telegram.org/apps</a>),
+      затем перезапустите сервер.</p>
+    <pre id="not-configured-error" class="error-box"></pre>
+  </div>
+</div>
+
+<!-- Настройки -->
+<div id="settings-modal" class="overlay hidden">
+  <div class="card card-wide">
+    <div class="card-head">
+      <h2>Настройки</h2>
+      <button class="btn btn-icon" data-close="settings-modal">✕</button>
+    </div>
+
+    <h3>Подключения к LLM</h3>
+    <div id="providers" class="providers"></div>
+    <details class="add-provider">
+      <summary>Добавить провайдера</summary>
+      <div class="grid-form">
+        <label>ID<input id="np-id" placeholder="my-provider"></label>
+        <label>Название<input id="np-label" placeholder="Мой провайдер"></label>
+        <label>Base URL<input id="np-base" placeholder="https://api.example.com/v1"></label>
+        <label>Модель<input id="np-model" placeholder="model-name"></label>
+        <label>API-ключ<input id="np-key" type="password" placeholder="необязательно"></label>
+      </div>
+      <button id="btn-add-provider" class="btn btn-primary">Добавить</button>
+    </details>
+
+    <h3>Генерация</h3>
+    <div class="grid-form">
+      <label>Температура<input id="gen-temperature" type="number" step="0.05" min="0" max="2"></label>
+      <label>top_p<input id="gen-top-p" type="number" step="0.05" min="0" max="1"></label>
+      <label>max_tokens<input id="gen-max-tokens" type="number" step="16" min="16"></label>
+      <label>Глубина истории<input id="gen-history" type="number" min="1" max="200"></label>
+      <label>Таймаут, с<input id="gen-timeout" type="number" min="5" max="900"></label>
+      <label class="checkbox"><input id="gen-strip" type="checkbox"> Вырезать &lt;think&gt;</label>
+    </div>
+    <label class="block">Системный промпт
+      <textarea id="gen-prompt" rows="7"></textarea>
+    </label>
+
+    <h3>Поведение</h3>
+    <div class="grid-form">
+      <label>Пауза перед ответом, с<input id="beh-debounce" type="number" step="0.5" min="0" max="600"></label>
+      <label class="checkbox"><input id="beh-typing" type="checkbox"> Имитировать набор текста</label>
+      <label class="checkbox"><input id="beh-read" type="checkbox"> Отмечать прочитанным</label>
+      <label class="checkbox"><input id="beh-reply" type="checkbox"> Отвечать реплаем</label>
+      <label class="checkbox"><input id="beh-memory" type="checkbox"> Автопамять о собеседнике</label>
+    </div>
+
+    <div class="card-foot">
+      <button id="btn-save-settings" class="btn btn-primary">Сохранить</button>
+      <span id="settings-status" class="muted"></span>
+    </div>
+  </div>
+</div>
+
+<!-- Память -->
+<div id="memory-modal" class="overlay hidden">
+  <div class="card">
+    <div class="card-head">
+      <h2>Память о собеседнике</h2>
+      <button class="btn btn-icon" data-close="memory-modal">✕</button>
+    </div>
+    <p class="muted">Этот текст подставляется в системный промпт. Можно править вручную.</p>
+    <textarea id="memory-text" rows="14"></textarea>
+    <div class="card-foot">
+      <button id="btn-save-memory" class="btn btn-primary">Сохранить</button>
+      <button id="btn-clear-memory" class="btn btn-ghost">Очистить</button>
+    </div>
+  </div>
+</div>
+
+<div id="toasts" class="toasts"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

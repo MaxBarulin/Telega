@@ -1,0 +1,126 @@
+# -*- coding: utf-8 -*-
+"""
+Точка входа веб-приложения.
+
+    uvicorn app.main:app --reload
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import __version__
+from .config import WEB_AUTH_TOKEN, store
+from .engine import engine
+from .hub import hub
+from .llm import LLMError, llm_client
+from .routers import auth, chats, settings, ws
+from .telegram_service import TelegramError, telegram
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+def log(message: str) -> None:
+    # flush=True: под uvicorn stdout буферизуется, иначе стартовые строки
+    # появляются в консоли с большой задержкой.
+    print(message, flush=True)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await telegram.start()
+    telegram.on_message(engine.handle_incoming)
+
+    status = telegram.status()
+    if not status["configured"]:
+        log("⚠️  Telegram не настроен: заполните TELEGRAM_API_ID/TELEGRAM_API_HASH в .env")
+    elif status["authorized"]:
+        log(f"✅ Telegram: вошли как {status['me']['title']}")
+    else:
+        log("🔑 Telegram подключён, требуется вход — откройте веб-интерфейс")
+
+    provider = store.config.provider()
+    if provider:
+        log(f"🤖 LLM: {provider.label} → {provider.model} ({provider.base_url})")
+    if WEB_AUTH_TOKEN:
+        log("🔒 Включён WEB_AUTH_TOKEN: открывайте интерфейс как /?token=…")
+
+    hub.publish("status", status)
+    try:
+        yield
+    finally:
+        await engine.shutdown()
+        await llm_client.aclose()
+        await telegram.stop()
+
+
+app = FastAPI(
+    title="Telegram LLM Bridge",
+    description="Веб-интерфейс и HTTP API для Telegram с ответами от LLM",
+    version=__version__,
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    # allow_credentials с «*» несовместимо по спецификации CORS; куки не используем.
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def auth_guard(request: Request, call_next):
+    if WEB_AUTH_TOKEN and request.url.path.startswith("/api"):
+        token = request.headers.get("x-auth-token") or request.query_params.get("token")
+        if token != WEB_AUTH_TOKEN:
+            return JSONResponse({"detail": "Неверный токен доступа."}, status_code=401)
+    return await call_next(request)
+
+
+@app.exception_handler(TelegramError)
+async def telegram_error_handler(request: Request, exc: TelegramError):
+    return JSONResponse({"detail": str(exc), "kind": "telegram"}, status_code=400)
+
+
+@app.exception_handler(LLMError)
+async def llm_error_handler(request: Request, exc: LLMError):
+    return JSONResponse({"detail": str(exc), "kind": "llm"}, status_code=502)
+
+
+app.include_router(auth.router)
+app.include_router(chats.router)
+app.include_router(settings.router)
+app.include_router(ws.router)
+
+
+@app.get("/api/health")
+async def health():
+    return {
+        "status": "ok",
+        "version": __version__,
+        "telegram": telegram.status(),
+        "clients": hub.subscriber_count,
+    }
+
+
+@app.get("/")
+async def index():
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("app.main:app", host="127.0.0.1", port=8000, reload=True)

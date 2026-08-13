@@ -1,35 +1,60 @@
 """
 FastAPI HTTP bridge for Telegram functionality.
 Exposes the existing Telethon client via REST API for the TypeScript agent.
+
+УСТАРЕЛО: основной интерфейс теперь `uvicorn app.main:app --reload` (порт 8000),
+он умеет всё то же самое под префиксом /api плюс веб-интерфейс и LLM.
+Этот модуль оставлен для совместимости с внешними интеграциями на порту 8765.
 """
 
 import os
+import sys
 import json
 import asyncio
-from datetime import datetime
-from typing import List, Dict, Optional, Union, Any
+from datetime import datetime, timezone
+from typing import List, Dict, Optional, Set, Union, Any
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from telethon import TelegramClient, functions
+from telethon import TelegramClient, functions, utils
 from telethon.sessions import StringSession
 from telethon.tl.types import User, Chat, Channel
 
+# Консоль Windows (cp1251) иначе падает на эмодзи в print().
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 load_dotenv()
 
-TELEGRAM_API_ID = int(os.getenv("TELEGRAM_API_ID"))
+_RAW_API_ID = (os.getenv("TELEGRAM_API_ID") or "").strip()
+if not _RAW_API_ID.isdigit() or not os.getenv("TELEGRAM_API_HASH"):
+    # Раньше здесь был int(None) -> TypeError при импорте, без понятного сообщения.
+    raise SystemExit("Заполните TELEGRAM_API_ID и TELEGRAM_API_HASH в .env")
+
+TELEGRAM_API_ID = int(_RAW_API_ID)
 TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH")
-TELEGRAM_SESSION_NAME = os.getenv("TELEGRAM_SESSION_NAME")
-SESSION_STRING = os.getenv("TELEGRAM_SESSION_STRING")
+TELEGRAM_SESSION_NAME = os.getenv("TELEGRAM_SESSION_NAME") or "telegram_session"
+SESSION_STRING = (os.getenv("TELEGRAM_SESSION_STRING") or "").strip()
+# В .env.example лежит заглушка — настоящая строка сессии заметно длиннее.
+if len(SESSION_STRING) < 100:
+    SESSION_STRING = ""
 
 # Global client instance
 client: TelegramClient = None
 
-# Global storage for watched chats
-watched_chats: Dict[str, asyncio.Queue] = {}
+# Global storage for watched chats: chat_id -> набор очередей (по одной на подписчика).
+watched_chats: Dict[str, Set[asyncio.Queue]] = {}
+
+
+def chat_key(entity_or_id) -> str:
+    """Канонический id чата — тот же, что отдаёт event.chat_id (у групп с -100…)."""
+    return str(utils.get_peer_id(entity_or_id))
 
 
 def json_serializer(obj):
@@ -60,7 +85,7 @@ def format_entity(entity) -> Dict[str, Any]:
     return result
 
 
-def format_message(message) -> Dict[str, Any]:
+def format_message(message, sender=None) -> Dict[str, Any]:
     """Format message information consistently."""
     result = {
         "id": message.id,
@@ -73,9 +98,9 @@ def format_message(message) -> Dict[str, Any]:
     sender_name = "Unknown"
     sender_id = None
     
-    # Try to get sender from message
-    if hasattr(message, 'sender') and message.sender:
-        sender = message.sender
+    # Try to get sender from message (или переданного явно — у message.sender нет сеттера)
+    sender = sender or getattr(message, 'sender', None)
+    if sender:
         sender_id = getattr(sender, 'id', None)
         
         if hasattr(sender, 'first_name'):
@@ -142,36 +167,30 @@ async def lifespan(app: FastAPI):
             print(f"⏭️  Skipping outgoing message")
             return
         
-        # Get chat ID
+        # Get chat ID (event.chat_id уже в каноническом виде, с -100… у групп)
         chat_id = str(event.chat_id)
-        print(f"📬 New message received in chat {chat_id}")
-        print(f"   Watched chats: {list(watched_chats.keys())}")
-        
+
         # Check if this chat is being watched
-        if chat_id in watched_chats:
-            print(f"   ✓ Chat is being watched, processing message...")
-            
-            # Get sender info (event might not have it populated)
+        queues = watched_chats.get(chat_id)
+        if not queues:
+            return
+
+        # Get sender info (event might not have it populated)
+        sender = None
+        try:
+            sender = await event.get_sender()
+        except Exception as e:
+            print(f"   Warning: Could not get sender: {e}")
+
+        message_data = format_message(event.message, sender=sender)
+        print(f"📬 {chat_id} / {message_data.get('sender_name')}: {(message_data.get('text') or '')[:50]}")
+
+        # Add message to every subscriber queue
+        for queue in list(queues):
             try:
-                sender = await event.get_sender()
-                # Attach sender to message if not already there
-                if not event.message.sender:
-                    event.message.sender = sender
-            except Exception as e:
-                print(f"   Warning: Could not get sender: {e}")
-            
-            message_data = format_message(event.message)
-            print(f"   Message from: {message_data.get('sender_name')}")
-            print(f"   Message text: {message_data.get('text', '')[:50]}...")
-            
-            # Add message to the queue for this chat
-            try:
-                await watched_chats[chat_id].put(message_data)
-                print(f"   ✓ Message added to queue")
-            except Exception as e:
-                print(f"   ✗ Error adding message to queue: {e}")
-        else:
-            print(f"   ⏭️  Chat not being watched")
+                queue.put_nowait(message_data)
+            except asyncio.QueueFull:
+                print(f"   ✗ Queue overflow for chat {chat_id}, message dropped")
     
     print("✅ Telegram client connected")
     
@@ -190,7 +209,9 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    # allow_credentials=True вместе с "*" запрещено спецификацией CORS: браузер
+    # отбрасывал такие ответы. Куки здесь не используются.
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -346,7 +367,8 @@ async def schedule_message(chat_id: Union[int, str], request: ScheduleMessageReq
         else:
             entity = await client.get_entity(int(chat_id))
 
-        schedule_time = datetime.now() + timedelta(minutes=request.minutes_from_now)
+        # Telethon ждёт время в UTC; datetime.now() без tzinfo давал сдвиг на часовой пояс.
+        schedule_time = datetime.now(timezone.utc) + timedelta(minutes=request.minutes_from_now)
         result = await client.send_message(entity, request.message, schedule=schedule_time)
 
         return {
@@ -568,8 +590,11 @@ async def forward_message(chat_id: Union[int, str], message_id: int, to_chat_id:
             to_entity = await client.get_entity(int(to_chat_id))
         
         result = await client.forward_messages(to_entity, message_id, from_entity)
-        
-        return {"success": True, "message_id": result.id if hasattr(result, 'id') else None}
+
+        # forward_messages возвращает список сообщений — раньше здесь всегда был None.
+        messages = result if isinstance(result, list) else [result]
+        ids = [m.id for m in messages if m is not None]
+        return {"success": True, "message_id": ids[0] if ids else None, "message_ids": ids}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -714,12 +739,15 @@ async def watch_chat(chat_id: Union[int, str], request: Request):
         else:
             entity = await client.get_entity(int(chat_id))
         
-        chat_id_str = str(entity.id)
-        
-        # Create queue for this chat if not exists
-        if chat_id_str not in watched_chats:
-            watched_chats[chat_id_str] = asyncio.Queue()
-        
+        # Ключ должен совпадать с event.chat_id: у групп это -100…, а не entity.id,
+        # из-за чего раньше события групп и каналов не доходили до подписчика.
+        chat_id_str = chat_key(entity)
+
+        # Своя очередь на каждого подписчика: раньше очередь была общей,
+        # первый отключившийся клиент удалял её у всех остальных.
+        queue: asyncio.Queue = asyncio.Queue(maxsize=500)
+        watched_chats.setdefault(chat_id_str, set()).add(queue)
+
         async def event_stream():
             """Stream new messages as Server-Sent Events."""
             try:
@@ -727,24 +755,23 @@ async def watch_chat(chat_id: Union[int, str], request: Request):
                     # Check if client disconnected
                     if await request.is_disconnected():
                         break
-                    
+
                     # Wait for new message with timeout
                     try:
-                        message = await asyncio.wait_for(
-                            watched_chats[chat_id_str].get(),
-                            timeout=30.0
-                        )
+                        message = await asyncio.wait_for(queue.get(), timeout=30.0)
                         # Send message as SSE
-                        print(f"   📤 Sending message via SSE: {message.get('text', '')[:50]}...")
                         yield f"data: {json.dumps(message, default=json_serializer)}\n\n"
                     except asyncio.TimeoutError:
                         # Send keep-alive ping
                         yield ": keep-alive\n\n"
             finally:
                 # Cleanup when client disconnects
-                if chat_id_str in watched_chats:
-                    del watched_chats[chat_id_str]
-                    print(f"📴 Stopped watching chat {chat_id_str}")
+                subscribers = watched_chats.get(chat_id_str)
+                if subscribers is not None:
+                    subscribers.discard(queue)
+                    if not subscribers:
+                        watched_chats.pop(chat_id_str, None)
+                print(f"📴 Stopped watching chat {chat_id_str}")
         
         print(f"👀 Started watching chat {chat_id_str}")
         return StreamingResponse(
@@ -769,8 +796,8 @@ async def unwatch_chat(chat_id: Union[int, str]):
         else:
             entity = await client.get_entity(int(chat_id))
         
-        chat_id_str = str(entity.id)
-        
+        chat_id_str = chat_key(entity)
+
         # Remove from watched chats
         if chat_id_str in watched_chats:
             del watched_chats[chat_id_str]
@@ -783,4 +810,7 @@ async def unwatch_chat(chat_id: Union[int, str]):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8765)
+
+    # 127.0.0.1, а не 0.0.0.0: API даёт полный доступ к аккаунту Telegram
+    # без какой-либо аутентификации, наружу его выставлять нельзя.
+    uvicorn.run(app, host=os.getenv("BRIDGE_HOST", "127.0.0.1"), port=int(os.getenv("BRIDGE_PORT", "8765")))
