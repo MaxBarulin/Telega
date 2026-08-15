@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 import time
 import uuid
@@ -17,6 +18,7 @@ from .config import ChatMode, store
 from .hub import hub
 from .llm import LLMError, llm_client
 from .memory import add_facts, load_memory, update_summary
+from .style import StyleProfile, analyze, humanize, split_reply, style_block
 from .telegram_service import TelegramError, entity_title, telegram
 
 MAX_SUGGESTIONS = 200
@@ -112,8 +114,12 @@ class ReplyEngine:
             task.cancel()
 
     async def _wait_then_reply(self, chat_key: str, mode: ChatMode) -> None:
+        config = store.config
+        # Ровно одинаковая задержка перед каждым ответом заметна не меньше,
+        # чем мгновенный ответ, — добавляем случайный разброс.
+        pause = config.debounce_seconds + random.uniform(0, max(0.0, config.reply_jitter_seconds))
         try:
-            await asyncio.sleep(store.config.debounce_seconds)
+            await asyncio.sleep(pause)
         except asyncio.CancelledError:
             return
 
@@ -138,6 +144,11 @@ class ReplyEngine:
     # ---------- генерация ----------
 
     async def build_messages(self, chat_key: str) -> List[Dict[str, str]]:
+        messages, _ = await self.build_context(chat_key)
+        return messages
+
+    async def build_context(self, chat_key: str) -> tuple[List[Dict[str, str]], StyleProfile]:
+        """Сообщения для LLM + профиль стиля владельца аккаунта."""
         config = store.config
         entity = await telegram.resolve(chat_key)
         history = await telegram.history(chat_key, limit=config.generation.history_limit)
@@ -147,6 +158,12 @@ class ReplyEngine:
 
         system = config.prompt_for(chat_key)
         system += f"\n\nСобеседник: {title}. Ты пишешь от лица: {my_name}."
+
+        # Стиль снимаем с собственных сообщений в этом же чате: с разными людьми
+        # человек пишет по-разному.
+        profile = analyze([item.get("text") or "" for item in history if item.get("out")])
+        if config.mimic_style:
+            system += style_block(profile)
 
         memory = load_memory(chat_key).strip()
         if memory:
@@ -173,7 +190,7 @@ class ReplyEngine:
 
         if len(messages) == 1:
             raise LLMError("В чате нет сообщений для контекста.")
-        return messages
+        return messages, profile
 
     async def generate(
         self,
@@ -187,14 +204,18 @@ class ReplyEngine:
             raise LLMError("Активный LLM-провайдер не настроен.")
 
         async with self._lock(chat_key):
-            messages = await self.build_messages(chat_key)
+            messages, profile = await self.build_context(chat_key)
             if instruction:
                 messages.append({"role": "system", "content": f"Дополнительное указание: {instruction}"})
 
             hub.publish("generating", {"chat_id": chat_key, "provider": provider.id})
             started = time.perf_counter()
-            text = await llm_client.complete(provider, messages, config.generation)
+            raw = await llm_client.complete(provider, messages, config.generation)
             elapsed_ms = int((time.perf_counter() - started) * 1000)
+
+        text = humanize(raw, profile if config.mimic_style else None) if config.humanize else raw
+        if not text:
+            raise LLMError("После очистки от служебных оборотов ответ оказался пустым.")
 
         self._drop_pending(chat_key, "superseded")
         suggestion = {
@@ -207,6 +228,8 @@ class ReplyEngine:
             "model": provider.model,
             "latency_ms": elapsed_ms,
             "trigger_ids": trigger_ids or [],
+            # Что выдала модель до очистки — видно в интерфейсе, если отличается.
+            "raw": raw if raw != text else None,
         }
         self._remember(suggestion)
         hub.publish("suggestion", suggestion)
@@ -231,16 +254,23 @@ class ReplyEngine:
         if config.reply_to_message and suggestion["trigger_ids"]:
             reply_to = suggestion["trigger_ids"][-1]
 
-        if config.typing_simulation:
-            try:
-                entity = await telegram.resolve(chat_key)
-                delay = min(len(final_text) / TYPING_CHARS_PER_SECOND, MAX_TYPING_SECONDS)
-                async with telegram.typing(entity):
-                    await asyncio.sleep(delay)
-            except Exception:
-                pass
+        chunks = split_reply(final_text) if config.split_long_replies else [final_text]
+        sent = None
+        for index, chunk in enumerate(chunks):
+            if config.typing_simulation:
+                try:
+                    entity = await telegram.resolve(chat_key)
+                    delay = min(len(chunk) / TYPING_CHARS_PER_SECOND, MAX_TYPING_SECONDS)
+                    async with telegram.typing(entity):
+                        await asyncio.sleep(delay)
+                except Exception:
+                    pass
+            sent = await telegram.send_message(
+                chat_key, chunk, reply_to=reply_to if index == 0 else None
+            )
+            if index < len(chunks) - 1:
+                await asyncio.sleep(random.uniform(0.7, 2.0))
 
-        sent = await telegram.send_message(chat_key, final_text, reply_to=reply_to)
         suggestion["status"] = "sent"
         suggestion["text"] = final_text
         hub.publish("suggestion.resolved", {"id": suggestion_id, "status": "sent"})

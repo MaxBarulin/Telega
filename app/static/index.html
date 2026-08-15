@@ -29,6 +29,13 @@
         <input id="chat-search" type="search" placeholder="Поиск чата…" autocomplete="off">
         <button id="btn-refresh-chats" class="btn btn-icon" title="Обновить список">⟳</button>
       </div>
+      <div id="chat-filters" class="chat-filters">
+        <button class="chip active" data-kind="private">Личные</button>
+        <button class="chip" data-kind="group">Группы</button>
+        <button class="chip" data-kind="channel">Каналы</button>
+        <button class="chip" data-kind="all">Все</button>
+      </div>
+      <div id="list-status" class="list-note hidden"></div>
       <div id="chat-list" class="chat-list"></div>
     </aside>
 
@@ -154,11 +161,22 @@
     <h3>Поведение</h3>
     <div class="grid-form">
       <label>Пауза перед ответом, с<input id="beh-debounce" type="number" step="0.5" min="0" max="600"></label>
+      <label>Случайный разброс, с<input id="beh-jitter" type="number" step="0.5" min="0" max="600"></label>
       <label class="checkbox"><input id="beh-typing" type="checkbox"> Имитировать набор текста</label>
       <label class="checkbox"><input id="beh-read" type="checkbox"> Отмечать прочитанным</label>
       <label class="checkbox"><input id="beh-reply" type="checkbox"> Отвечать реплаем</label>
       <label class="checkbox"><input id="beh-memory" type="checkbox"> Автопамять о собеседнике</label>
     </div>
+
+    <h3>Чтобы не выдать автоматизацию</h3>
+    <div class="grid-form">
+      <label class="checkbox"><input id="beh-mimic" type="checkbox"> Подражать вашему стилю письма</label>
+      <label class="checkbox"><input id="beh-humanize" type="checkbox"> Чистить ответ от оборотов ассистента</label>
+      <label class="checkbox"><input id="beh-split" type="checkbox"> Длинный ответ — несколькими сообщениями</label>
+    </div>
+    <p class="muted">Стиль (длина, регистр, точки, эмодзи) снимается с ваших же сообщений
+      в этом чате — примеры уходят в промпт. Чистка убирает markdown, «*действия*»,
+      «чем могу помочь» и подобное уже после генерации.</p>
 
     <div class="card-foot">
       <button id="btn-save-settings" class="btn btn-primary">Сохранить</button>

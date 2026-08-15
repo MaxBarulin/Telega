@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter
 
 from ..hub import hub
@@ -27,6 +29,8 @@ async def sign_in(request: SignInRequest):
     result = await telegram.sign_in(code=request.code, password=request.password)
     if result.get("authorized"):
         hub.publish("status", telegram.status())
+        # Сразу читаем диалоги в фон, чтобы список не ждали при первом открытии.
+        asyncio.create_task(telegram.load_dialogs())
     return result
 
 

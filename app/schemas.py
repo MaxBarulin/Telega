@@ -88,7 +88,11 @@ class GenerationUpdate(BaseModel):
 class BehaviourUpdate(BaseModel):
     active_provider: Optional[str] = None
     debounce_seconds: Optional[float] = Field(default=None, ge=0, le=600)
+    reply_jitter_seconds: Optional[float] = Field(default=None, ge=0, le=600)
     typing_simulation: Optional[bool] = None
+    mimic_style: Optional[bool] = None
+    humanize: Optional[bool] = None
+    split_long_replies: Optional[bool] = None
     mark_as_read: Optional[bool] = None
     reply_to_message: Optional[bool] = None
     memory_autoupdate: Optional[bool] = None

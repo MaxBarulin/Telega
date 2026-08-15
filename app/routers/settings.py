@@ -38,7 +38,11 @@ def snapshot() -> Dict[str, Any]:
         "generation": config.generation.model_dump(),
         "behaviour": {
             "debounce_seconds": config.debounce_seconds,
+            "reply_jitter_seconds": config.reply_jitter_seconds,
             "typing_simulation": config.typing_simulation,
+            "mimic_style": config.mimic_style,
+            "humanize": config.humanize,
+            "split_long_replies": config.split_long_replies,
             "mark_as_read": config.mark_as_read,
             "reply_to_message": config.reply_to_message,
             "memory_autoupdate": config.memory_autoupdate,

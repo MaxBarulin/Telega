@@ -12,6 +12,7 @@ event.chat_id, поэтому подписки на группы и каналы
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
 
@@ -27,6 +28,7 @@ from telethon.sessions import StringSession
 from telethon.tl.types import Channel, Chat, User
 
 from .config import telegram_settings
+from .hub import hub
 
 MessageHandler = Callable[[Dict[str, Any]], Awaitable[None]]
 
@@ -85,6 +87,12 @@ class TelegramService:
         self._login_hash: Optional[str] = None
         self._dialogs_refreshed = False
         self._lock = asyncio.Lock()
+        # Полный список диалогов держим в памяти: см. load_dialogs().
+        self._dialog_cache: List[Dict[str, Any]] = []
+        self._dialogs_loaded_at: float = 0.0
+        self._dialogs_lock = asyncio.Lock()
+        self.dialogs_loading = False
+        self.dialog_scan_limit: int = 5000
 
     # ---------- жизненный цикл ----------
 
@@ -138,6 +146,8 @@ class TelegramService:
         self.client = None
         self.me = None
         self._entity_cache.clear()
+        self._dialog_cache.clear()
+        self._dialogs_loaded_at = 0.0
 
     async def _refresh_me(self) -> None:
         me = await self.client.get_me()
@@ -152,6 +162,8 @@ class TelegramService:
             "error": self.error,
             "awaiting_code": self._login_hash is not None,
             "session_kind": "string" if telegram_settings.session_string else "file",
+            "dialogs_loaded": len(self._dialog_cache),
+            "dialogs_loading": self.dialogs_loading,
         }
 
     def _require_client(self) -> TelegramClient:
@@ -257,11 +269,10 @@ class TelegramService:
         except (ValueError, TypeError):
             # Telethon не знает access_hash — подтягиваем диалоги и пробуем ещё раз.
             if not self._dialogs_refreshed:
-                self._dialogs_refreshed = True
                 try:
-                    await client.get_dialogs(limit=200)
+                    await self.load_dialogs()
                 except Exception:
-                    pass
+                    self._dialogs_refreshed = True
             try:
                 entity = await _lookup()
             except Exception as exc:
@@ -275,22 +286,155 @@ class TelegramService:
 
     # ---------- чтение ----------
 
-    async def dialogs(self, limit: int = 100) -> List[Dict[str, Any]]:
+    @staticmethod
+    def matches_kind(chat_type: str, kind: str) -> bool:
+        if kind == "all":
+            return True
+        if kind == "private":
+            # Ботов сюда не пускаем: переписка с ними — не то, ради чего это всё.
+            return chat_type == "user"
+        if kind == "group":
+            return chat_type in ("group", "supergroup")
+        if kind == "channel":
+            return chat_type == "channel"
+        return True
+
+    async def load_dialogs(self, scan_limit: Optional[int] = None, force: bool = False) -> int:
+        """
+        Читает ВЕСЬ список диалогов в память.
+
+        Постранично отдавать диалоги бессмысленно: чтобы найти личную переписку,
+        её сначала нужно встретить при обходе, а у активного аккаунта первые сотни
+        позиций занимает лента каналов. Поэтому один раз проходим всё и дальше
+        фильтруем и ищем по кэшу — мгновенно и по всем чатам сразу.
+        """
         client = self._require_auth()
-        result = []
-        for dialog in await client.get_dialogs(limit=limit):
-            entity = dialog.entity
-            self._entity_cache[entity_key(entity)] = entity
-            info = format_entity(entity)
-            info.update(
-                unread_count=dialog.unread_count,
-                pinned=bool(dialog.pinned),
-                archived=bool(dialog.archived),
-                last_message=(dialog.message.message or "")[:120] if dialog.message else "",
-                last_message_date=self._iso(dialog.message.date) if dialog.message else None,
+        if self._dialog_cache and not force:
+            return len(self._dialog_cache)
+
+        async with self._dialogs_lock:
+            if self._dialog_cache and not force:
+                return len(self._dialog_cache)
+
+            limit = scan_limit if scan_limit is not None else self.dialog_scan_limit
+            self.dialogs_loading = True
+            hub.publish("chats.loading", {"loading": True})
+            cache: List[Dict[str, Any]] = []
+            try:
+                async for dialog in client.iter_dialogs(limit=limit):
+                    entity = dialog.entity
+                    if entity is None:
+                        continue
+                    key = entity_key(entity)
+                    self._entity_cache[key] = entity
+
+                    info = format_entity(entity)
+                    info.update(
+                        unread_count=dialog.unread_count,
+                        pinned=bool(dialog.pinned),
+                        archived=bool(dialog.archived),
+                        last_message=(dialog.message.message or "")[:120] if dialog.message else "",
+                        last_message_date=self._iso(dialog.message.date) if dialog.message else None,
+                    )
+                    cache.append(info)
+            except Exception as exc:
+                print(f"[telegram] не удалось прочитать диалоги: {exc}", flush=True)
+                if not cache:
+                    self.dialogs_loading = False
+                    hub.publish("chats.loading", {"loading": False, "error": str(exc)})
+                    raise TelegramError(f"Не удалось получить список чатов: {exc}") from exc
+
+            self._dialog_cache = cache
+            self._dialogs_loaded_at = time.time()
+            self._dialogs_refreshed = True
+            self.dialogs_loading = False
+            hub.publish(
+                "chats.loading",
+                {"loading": False, "total": len(cache), "at": self._dialogs_loaded_at},
             )
+            return len(cache)
+
+    @staticmethod
+    def _matches_query(info: Dict[str, Any], query: str) -> bool:
+        haystack = " ".join(
+            str(part or "")
+            for part in (
+                info.get("title"),
+                info.get("username"),
+                info.get("first_name"),
+                info.get("last_name"),
+                info.get("phone"),
+                info.get("id"),
+            )
+        ).lower()
+        return all(word in haystack for word in query.lower().split())
+
+    async def dialogs(
+        self,
+        limit: int = 500,
+        kind: str = "all",
+        query: Optional[str] = None,
+        refresh: bool = False,
+        scan_limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Отфильтрованный список из кэша + сколько всего подходит под фильтр."""
+        await self.load_dialogs(scan_limit=scan_limit, force=refresh)
+
+        query = (query or "").strip()
+        matched = [
+            info
+            for info in self._dialog_cache
+            if self.matches_kind(info["type"], kind) and (not query or self._matches_query(info, query))
+        ]
+        return {
+            "chats": [dict(info) for info in matched[:limit]],
+            "total": len(matched),
+            "loaded": len(self._dialog_cache),
+            "loaded_at": self._dialogs_loaded_at,
+        }
+
+    async def search_chats(self, query: str, limit: int = 20) -> List[Dict[str, Any]]:
+        """
+        Поиск среди тех, с кем переписки ещё нет: по контактам и глобально
+        по @username. В кэше диалогов такого человека быть не может.
+        """
+        client = self._require_auth()
+        query = query.strip()
+        if not query:
+            return []
+
+        try:
+            found = await client(functions.contacts.SearchRequest(q=query, limit=limit))
+        except Exception as exc:
+            print(f"[telegram] глобальный поиск не сработал: {exc}", flush=True)
+            return []
+
+        known = {info["id"] for info in self._dialog_cache}
+        result: List[Dict[str, Any]] = []
+        seen: set = set()
+        for entity in list(found.users) + list(found.chats):
+            key = entity_key(entity)
+            if key in seen or key in known:
+                continue
+            seen.add(key)
+            self._entity_cache[key] = entity
+            info = format_entity(entity)
+            info.update(unread_count=0, last_message="", last_message_date=None, from_search=True)
             result.append(info)
         return result
+
+    def touch_dialog(self, chat_key: str, text: str, out: bool) -> bool:
+        """Обновляет превью в кэше при новом сообщении. False — чата в кэше нет."""
+        for index, info in enumerate(self._dialog_cache):
+            if info["id"] == chat_key:
+                info["last_message"] = (text or "")[:120]
+                info["last_message_date"] = datetime.now(timezone.utc).isoformat()
+                if not out:
+                    info["unread_count"] = (info.get("unread_count") or 0) + 1
+                # Свежий чат — наверх, как в самом Telegram.
+                self._dialog_cache.insert(0, self._dialog_cache.pop(index))
+                return True
+        return False
 
     @staticmethod
     def _iso(value: Optional[datetime]) -> Optional[str]:
@@ -374,7 +518,15 @@ class TelegramService:
             kwargs["schedule"] = datetime.now(timezone.utc) + timedelta(minutes=schedule_minutes)
 
         message = await client.send_message(entity, text, **kwargs)
-        return await self.format_message(message, entity_key(entity))
+        payload = await self.format_message(message, entity_key(entity))
+
+        # Свои отправленные сообщения Telethon обычно НЕ присылает обратно как
+        # NewMessage (апдейт приходит результатом самого вызова), поэтому в
+        # интерфейсе их не было видно — публикуем событие сами.
+        # Отложенные сообщения в ленту чата пока не попадают, их не шлём.
+        if not schedule_minutes:
+            hub.publish("message", payload)
+        return payload
 
     async def edit_message(self, chat_id: Union[int, str], message_id: int, text: str) -> Dict[str, Any]:
         client = self._require_auth()
@@ -437,6 +589,11 @@ class TelegramService:
         try:
             key = str(event.chat_id)
             payload = await self.format_message(event.message, key)
+
+            # Держим кэш диалогов в актуальном состоянии, чтобы список не устаревал.
+            if not self.touch_dialog(key, payload["text"], payload["out"]) and self._dialog_cache:
+                hub.publish("chats.stale", {"chat_id": key})
+
             for handler in self._handlers:
                 try:
                     await handler(payload)
