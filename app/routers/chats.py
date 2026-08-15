@@ -28,15 +28,57 @@ from ..telegram_service import entity_key, format_entity, telegram
 router = APIRouter(prefix="/api", tags=["chats"])
 
 
-@router.get("/chats")
-async def list_chats(limit: int = Query(default=100, ge=1, le=500)):
-    dialogs = await telegram.dialogs(limit=limit)
+def _with_config(dialogs: list) -> list:
     config = store.config
     for dialog in dialogs:
         chat_cfg = config.chat(dialog["id"])
         dialog["mode"] = chat_cfg.mode
         dialog["memory_enabled"] = chat_cfg.memory_enabled
-    return {"chats": dialogs, "count": len(dialogs)}
+    return dialogs
+
+
+@router.get("/chats")
+async def list_chats(
+    limit: int = Query(default=500, ge=1, le=2000),
+    kind: str = Query(default="private", pattern="^(private|group|channel|all)$"),
+    query: Optional[str] = Query(default=None, description="Поиск по имени, @username, телефону, id"),
+    refresh: bool = Query(default=False, description="Перечитать список диалогов у Telegram"),
+    global_search: bool = Query(default=True, description="Дополнять поиск контактами вне диалогов"),
+):
+    """
+    Список диалогов. По умолчанию — только личные переписки, без ботов.
+
+    Поиск идёт по всему списку диалогов (он целиком прочитан в память), а не по
+    видимой странице; если совпадений мало, добавляются контакты, переписки
+    с которыми ещё нет.
+    """
+    result = await telegram.dialogs(limit=limit, kind=kind, query=query, refresh=refresh)
+    chats = _with_config(result["chats"])
+
+    if query and global_search and len(chats) < 10 and len(query.strip()) >= 2:
+        extra = await telegram.search_chats(query, limit=20)
+        if kind != "all":
+            extra = [c for c in extra if telegram.matches_kind(c["type"], kind)]
+        chats = chats + _with_config(extra)
+
+    return {
+        "chats": chats,
+        "count": len(chats),
+        "total": result["total"],
+        "loaded": result["loaded"],
+        "loaded_at": result["loaded_at"],
+        "kind": kind,
+    }
+
+
+@router.get("/chats-search")
+async def search_chats(
+    query: str = Query(..., min_length=2),
+    limit: int = Query(default=20, ge=1, le=50),
+):
+    """Поиск только среди тех, с кем переписки ещё нет (контакты и глобальный поиск)."""
+    found = await telegram.search_chats(query, limit=limit)
+    return {"chats": _with_config(found), "count": len(found)}
 
 
 @router.get("/chats/{chat_id}")

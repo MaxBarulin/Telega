@@ -7,8 +7,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Optional
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -26,6 +28,14 @@ from .telegram_service import TelegramError, telegram
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
+async def _preload_dialogs() -> None:
+    try:
+        total = await telegram.load_dialogs()
+        log(f"💬 Диалогов загружено: {total}")
+    except Exception as exc:
+        log(f"⚠️  Не удалось загрузить список диалогов: {exc}")
+
+
 def log(message: str) -> None:
     # flush=True: под uvicorn stdout буферизуется, иначе стартовые строки
     # появляются в консоли с большой задержкой.
@@ -38,10 +48,14 @@ async def lifespan(app: FastAPI):
     telegram.on_message(engine.handle_incoming)
 
     status = telegram.status()
+    preload: Optional[asyncio.Task] = None
     if not status["configured"]:
         log("⚠️  Telegram не настроен: заполните TELEGRAM_API_ID/TELEGRAM_API_HASH в .env")
     elif status["authorized"]:
         log(f"✅ Telegram: вошли как {status['me']['title']}")
+        # Список диалогов читается целиком и небыстро — греем кэш заранее,
+        # чтобы интерфейс открылся сразу со всеми чатами.
+        preload = asyncio.create_task(_preload_dialogs())
     else:
         log("🔑 Telegram подключён, требуется вход — откройте веб-интерфейс")
 
@@ -55,6 +69,8 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        if preload and not preload.done():
+            preload.cancel()
         await engine.shutdown()
         await llm_client.aclose()
         await telegram.stop()

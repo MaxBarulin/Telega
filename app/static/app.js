@@ -11,6 +11,10 @@ const state = {
   messages: [],
   suggestions: {},   // chat_id -> suggestion
   filter: '',
+  kind: 'private',   // какие диалоги показывать: private | group | channel | all
+  total: 0,          // сколько всего подходит под фильтр
+  loaded: 0,         // сколько диалогов прочитано с сервера
+  searchTimer: null,
   ws: null,
   wsRetry: 0,
 };
@@ -50,6 +54,15 @@ function toast(message, kind = '') {
 }
 
 function show(id, visible) { $(id).classList.toggle('hidden', !visible); }
+
+function plural(count, one, few, many) {
+  const mod100 = count % 100;
+  if (mod100 >= 11 && mod100 <= 14) return many;
+  const mod10 = count % 10;
+  if (mod10 === 1) return one;
+  if (mod10 >= 2 && mod10 <= 4) return few;
+  return many;
+}
 
 function initials(title) {
   return (title || '?').trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join('').toUpperCase();
@@ -93,24 +106,65 @@ function applyStatus(status) {
 
 /* ---------- чаты ---------- */
 
-async function loadChats() {
+async function loadChats(options = {}) {
+  const params = new URLSearchParams({ kind: state.kind, limit: '500' });
+  if (state.filter) params.set('query', state.filter);
+  if (options.refresh) params.set('refresh', '1');
+
+  setListNote(options.refresh ? 'перечитываю список у Telegram…' : 'загружаю…');
   try {
-    const data = await api('GET', '/api/chats?limit=100');
+    const data = await api('GET', `/api/chats?${params}`);
     state.chats = data.chats;
+    state.total = data.total;
+    state.loaded = data.loaded;
     renderChats();
   } catch (error) {
+    setListNote('');
     toast(`Не удалось загрузить чаты: ${error.message}`, 'error');
   }
+}
+
+function setListNote(text) {
+  const note = $('list-status');
+  note.textContent = text;
+  note.classList.toggle('hidden', !text);
+}
+
+// Список фильтруется по типу на сервере, поэтому сообщение из чата другого типа
+// не должно каждый раз перезагружать список.
+let reloadPending = 0;
+function scheduleChatsReload() {
+  const now = Date.now();
+  if (now - reloadPending < 15000) return;
+  reloadPending = now;
+  loadChats();
 }
 
 function renderChats() {
   const list = $('chat-list');
   list.textContent = '';
-  const filter = state.filter.toLowerCase();
 
+  if (!state.chats.length) {
+    setListNote(state.filter ? 'ничего не найдено' : 'диалогов этого типа нет');
+    return;
+  }
+
+  const shown = state.chats.length;
+  setListNote(
+    (state.total > shown ? `показано ${shown} из ${state.total}` : `${shown} ${plural(shown, 'чат', 'чата', 'чатов')}`)
+    + (state.loaded ? ` · всего диалогов ${state.loaded}` : '')
+  );
+
+  let searchNoteAdded = false;
   state.chats
-    .filter((chat) => !filter || (chat.title || '').toLowerCase().includes(filter))
     .forEach((chat) => {
+      if (chat.from_search && !searchNoteAdded) {
+        searchNoteAdded = true;
+        const note = document.createElement('div');
+        note.className = 'list-note';
+        note.textContent = 'переписки ещё нет';
+        list.appendChild(note);
+      }
       const item = document.createElement('div');
       item.className = 'chat-item' + (state.activeChat && chat.id === state.activeChat.id ? ' active' : '');
       item.onclick = () => selectChat(chat.id);
@@ -144,7 +198,7 @@ function renderChats() {
 
       const preview = document.createElement('div');
       preview.className = 'chat-item-preview';
-      preview.textContent = chat.last_message || '—';
+      preview.textContent = chat.last_message || (chat.username ? `@${chat.username}` : '—');
 
       body.append(titleRow, preview);
       item.append(avatar, body);
@@ -235,7 +289,9 @@ function renderSuggestion() {
   if (!suggestion) return;
 
   $('suggestion-text').value = suggestion.text;
-  $('suggestion-meta').textContent = `${suggestion.model} · ${suggestion.latency_ms} мс`;
+  const meta = $('suggestion-meta');
+  meta.textContent = `${suggestion.model} · ${suggestion.latency_ms} мс` + (suggestion.raw ? ' · почищено' : '');
+  meta.title = suggestion.raw ? `До очистки:\n${suggestion.raw}` : '';
 }
 
 async function sendSuggestion() {
@@ -328,10 +384,14 @@ function applySettings(settings) {
 
   const behaviour = settings.behaviour;
   $('beh-debounce').value = behaviour.debounce_seconds;
+  $('beh-jitter').value = behaviour.reply_jitter_seconds;
   $('beh-typing').checked = behaviour.typing_simulation;
   $('beh-read').checked = behaviour.mark_as_read;
   $('beh-reply').checked = behaviour.reply_to_message;
   $('beh-memory').checked = behaviour.memory_autoupdate;
+  $('beh-mimic').checked = behaviour.mimic_style;
+  $('beh-humanize').checked = behaviour.humanize;
+  $('beh-split').checked = behaviour.split_long_replies;
 
   renderProviders();
 }
@@ -463,10 +523,14 @@ async function saveSettings() {
   };
   const behaviour = {
     debounce_seconds: Number($('beh-debounce').value),
+    reply_jitter_seconds: Number($('beh-jitter').value),
     typing_simulation: $('beh-typing').checked,
     mark_as_read: $('beh-read').checked,
     reply_to_message: $('beh-reply').checked,
     memory_autoupdate: $('beh-memory').checked,
+    mimic_style: $('beh-mimic').checked,
+    humanize: $('beh-humanize').checked,
+    split_long_replies: $('beh-split').checked,
   };
   try {
     await api('PATCH', '/api/settings/generation', generation);
@@ -523,7 +587,7 @@ function handleEvent(event) {
       }
       renderChats();
     } else if (!data.out) {
-      loadChats();
+      scheduleChatsReload();
     }
     if (state.activeChat && state.activeChat.id === data.chat_id) appendMessage(data);
     return;
@@ -541,6 +605,21 @@ function handleEvent(event) {
       if (suggestion.id === data.id) delete state.suggestions[chatId];
     });
     renderSuggestion();
+    return;
+  }
+
+  if (type === 'chats.loading') {
+    if (data.loading) {
+      setListNote('читаю список диалогов у Telegram…');
+    } else if (data.total !== undefined) {
+      loadChats();
+    }
+    return;
+  }
+
+  if (type === 'chats.stale') {
+    // Сообщение из чата, которого нет в кэше, — список пора перечитать.
+    scheduleChatsReload();
     return;
   }
 
@@ -619,8 +698,24 @@ function bindEvents() {
     button.onclick = () => show(button.dataset.close, false);
   });
 
-  $('btn-refresh-chats').onclick = loadChats;
-  $('chat-search').oninput = (event) => { state.filter = event.target.value; renderChats(); };
+  $('btn-refresh-chats').onclick = () => loadChats({ refresh: true });
+
+  $('chat-search').oninput = (event) => {
+    state.filter = event.target.value.trim();
+    // Поиск идёт на сервере: по всему списку диалогов, а не по видимой странице,
+    // плюс по контактам, с которыми переписки ещё нет.
+    clearTimeout(state.searchTimer);
+    state.searchTimer = setTimeout(() => loadChats(), 250);
+  };
+
+  $('chat-filters').onclick = (event) => {
+    const button = event.target.closest('.chip');
+    if (!button) return;
+    state.kind = button.dataset.kind;
+    document.querySelectorAll('#chat-filters .chip')
+      .forEach((chip) => chip.classList.toggle('active', chip === button));
+    loadChats();
+  };
 
   $('mode-select').onchange = async (event) => {
     try {

@@ -51,16 +51,19 @@ async def ensure_login() -> None:
 async def choose_chat():
     while True:
         print("\n--- Выбор чата ---")
-        print("1. Список последних диалогов")
+        print("1. Последние личные переписки")
         print("2. Ввести username/ID вручную")
+        print("3. Все диалоги (включая группы и каналы)")
         print("q. Выход")
         choice = (await ask("Выбор: ")).lower()
 
         if choice == "q":
             sys.exit(0)
 
-        if choice == "1":
-            dialogs = await telegram.dialogs(limit=20)
+        if choice in ("1", "3"):
+            print("Загрузка диалогов…")
+            result = await telegram.dialogs(limit=20, kind="private" if choice == "1" else "all")
+            dialogs = result["chats"]
             if not dialogs:
                 print("Диалогов не найдено.")
                 continue
