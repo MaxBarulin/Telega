@@ -83,6 +83,7 @@ class JobStore:
         text: Optional[str] = None,
         min_pay: Optional[int] = None,
         only_geo: bool = False,
+        no_geo: bool = False,
         with_contact: bool = False,
         limit: int = 200,
     ) -> List[Dict[str, Any]]:
@@ -93,6 +94,8 @@ class JobStore:
             if min_pay and (job.get("pay_amount") or 0) < min_pay:
                 continue
             if only_geo and job.get("lat") is None:
+                continue
+            if no_geo and job.get("lat") is not None:
                 continue
             if with_contact and not (job.get("contacts") or job.get("author_contact")):
                 continue

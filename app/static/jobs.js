@@ -7,6 +7,7 @@ const jobsState = {
   filter: '',
   minPay: 0,
   onlyGeo: false,
+  noGeo: false,
   withContact: false,
   searchTimer: null,
   status: null,
@@ -19,6 +20,7 @@ async function loadJobs() {
   if (jobsState.filter) params.set('query', jobsState.filter);
   if (jobsState.minPay) params.set('min_pay', String(jobsState.minPay));
   if (jobsState.onlyGeo) params.set('only_geo', '1');
+  if (jobsState.noGeo) params.set('no_geo', '1');
   if (jobsState.withContact) params.set('with_contact', '1');
 
   try {
@@ -79,6 +81,12 @@ function renderJobs() {
   }
 
   jobsState.items.forEach((job) => list.appendChild(jobCard(job)));
+
+  const missing = jobsState.items.filter((job) => !job.lat).length;
+  if (missing) {
+    const note = $('jobs-status');
+    note.textContent = `${note.textContent} · без метки: ${missing}`;
+  }
   syncMarkers();
 }
 
@@ -111,7 +119,8 @@ function contactLink(contact) {
 
 function jobCard(job) {
   const card = document.createElement('article');
-  card.className = 'job-card' + (job.id === jobsState.activeId ? ' active' : '');
+  const noGeo = !job.lat;
+  card.className = 'job-card' + (job.id === jobsState.activeId ? ' active' : '') + (noGeo ? ' no-geo' : '');
   card.dataset.id = job.id;
   card.onclick = () => focusJob(job.id, true);
 
@@ -144,12 +153,14 @@ function jobCard(job) {
       onMap.textContent = 'на карте';
       onMap.onclick = (event) => { event.stopPropagation(); focusJob(job.id, true, true); };
       place.appendChild(onMap);
-    } else if (job.geo_status === 'failed') {
-      place.appendChild(badge('не нашлось на карте', 'muted'));
+    } else {
+      // Адрес в объявлении есть, но координат нет — это видно и в списке.
+      place.appendChild(badge('нет на карте', 'no-geo'));
     }
   } else {
     place.textContent = '📍 место не указано';
     place.classList.add('muted-text');
+    place.appendChild(badge('нет на карте', 'no-geo'));
   }
 
   const summary = document.createElement('p');
@@ -308,7 +319,16 @@ function initJobs() {
     jobsState.searchTimer = setTimeout(loadJobs, 250);
   };
   $('jobs-min-pay').onchange = (event) => { jobsState.minPay = Number(event.target.value) || 0; loadJobs(); };
-  $('jobs-only-geo').onchange = (event) => { jobsState.onlyGeo = event.target.checked; loadJobs(); };
+  $('jobs-only-geo').onchange = (event) => {
+    jobsState.onlyGeo = event.target.checked;
+    if (jobsState.onlyGeo) { jobsState.noGeo = false; $('jobs-no-geo').checked = false; }
+    loadJobs();
+  };
+  $('jobs-no-geo').onchange = (event) => {
+    jobsState.noGeo = event.target.checked;
+    if (jobsState.noGeo) { jobsState.onlyGeo = false; $('jobs-only-geo').checked = false; }
+    loadJobs();
+  };
   $('jobs-with-contact').onchange = (event) => { jobsState.withContact = event.target.checked; loadJobs(); };
 
   const patch = async (payload) => {

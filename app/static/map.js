@@ -17,6 +17,7 @@ class MiniMap {
     this.markers = [];
     this.selectHandler = null;
     this.tiles = new Map();
+    this.pinNodes = new Map();
 
     this.layer = document.createElement('div');
     this.layer.className = 'minimap-layer';
@@ -180,12 +181,45 @@ class MiniMap {
 
   setMarkers(markers) {
     this.markers = markers;
+
+    // Узлы переиспользуем: пересоздавать их на каждый сдвиг мыши расточительно.
+    const alive = new Set(markers.map((marker) => marker.id));
+    for (const [id, node] of this.pinNodes) {
+      if (!alive.has(id)) { node.remove(); this.pinNodes.delete(id); }
+    }
+    markers.forEach((marker) => {
+      if (!this.pinNodes.has(marker.id)) this.pinNodes.set(marker.id, this.createPin(marker));
+    });
     this.renderPins();
   }
 
   setActive(id) {
     this.activeId = id;
     this.renderPins();
+  }
+
+  createPin(marker) {
+    const pin = document.createElement('button');
+    pin.type = 'button';
+    pin.className = 'minimap-pin';
+    pin.title = marker.title || '';
+
+    // Форма-«капля» повёрнута на 45°, подпись внутри — обратно, чтобы не косила.
+    const shape = document.createElement('span');
+    shape.className = 'minimap-pin-shape';
+    const label = document.createElement('span');
+    label.className = 'minimap-pin-label';
+    label.textContent = marker.label || '';
+    shape.appendChild(label);
+    pin.appendChild(shape);
+
+    pin.onclick = (event) => {
+      event.stopPropagation();
+      this.setActive(marker.id);
+      if (this.selectHandler) this.selectHandler(marker);
+    };
+    this.pins.appendChild(pin);
+    return pin;
   }
 
   /* ---------- отрисовка ---------- */
@@ -235,24 +269,21 @@ class MiniMap {
 
   renderPins() {
     const origin = this.origin;
-    this.pins.textContent = '';
-
     this.markers.forEach((marker) => {
-      if (!Number.isFinite(marker.lat) || !Number.isFinite(marker.lon)) return;
+      const node = this.pinNodes.get(marker.id);
+      if (!node) return;
+      if (!Number.isFinite(marker.lat) || !Number.isFinite(marker.lon)) {
+        node.style.display = 'none';
+        return;
+      }
       const point = this.project(marker.lat, marker.lon);
-
-      const pin = document.createElement('button');
-      pin.type = 'button';
-      pin.className = 'minimap-pin' + (marker.id === this.activeId ? ' active' : '');
-      pin.style.transform = `translate(${point.x - origin.x}px, ${point.y - origin.y}px)`;
-      pin.title = marker.title || '';
-      pin.textContent = marker.label || '•';
-      pin.onclick = (event) => {
-        event.stopPropagation();
-        this.setActive(marker.id);
-        if (this.selectHandler) this.selectHandler(marker);
-      };
-      this.pins.appendChild(pin);
+      // Позиционируем через left/top, а не transform: transform на самом пине
+      // складывался бы с поворотом «капли» и уводил метку в сторону.
+      node.style.display = '';
+      node.style.left = `${point.x - origin.x}px`;
+      node.style.top = `${point.y - origin.y}px`;
+      node.classList.toggle('active', marker.id === this.activeId);
     });
   }
+
 }
