@@ -574,6 +574,9 @@ function connectWS() {
 function handleEvent(event) {
   const { type, data } = event;
 
+  // События вкладки «Подработки» обрабатывает jobs.js.
+  if (typeof handleJobEvent === 'function' && handleJobEvent(event)) return;
+
   if (type === 'status') { applyStatus(data); if (data.authorized) loadChats(); return; }
   if (type === 'settings') { applySettings(data); return; }
   if (type === 'ping') return;
