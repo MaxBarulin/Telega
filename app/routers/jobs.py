@@ -36,6 +36,7 @@ async def list_jobs(
     query: Optional[str] = Query(default=None),
     min_pay: Optional[int] = Query(default=None, ge=0),
     only_geo: bool = Query(default=False, description="Только те, что легли на карту"),
+    no_geo: bool = Query(default=False, description="Только те, что на карту не легли"),
     with_contact: bool = Query(default=False),
     limit: int = Query(default=200, ge=1, le=1000),
 ):
@@ -43,6 +44,7 @@ async def list_jobs(
         text=query,
         min_pay=min_pay,
         only_geo=only_geo,
+        no_geo=no_geo,
         with_contact=with_contact,
         limit=limit,
     )

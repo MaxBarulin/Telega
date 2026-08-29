@@ -392,21 +392,33 @@ textarea { resize: vertical; width: 100%; }
 
 .minimap-pin {
   position: absolute; top: 0; left: 0;
+  /* Позиция задаётся через left/top. Ставить сюда ещё и transform нельзя:
+     он сложится с поворотом «капли» и уведёт метку в сторону. */
   margin: -30px 0 0 -12px;
   width: 24px; height: 24px;
+  padding: 0; border: none; background: none;
+  cursor: pointer; pointer-events: auto;
+}
+.minimap-pin-shape {
+  display: block;
+  width: 24px; height: 24px;
   border-radius: 50% 50% 50% 0;
-  transform-origin: bottom left;
-  rotate: -45deg;
+  transform: rotate(-45deg);
   background: var(--accent);
   border: 2px solid #0b1119;
-  color: #05121f;
-  font-size: 11px; font-weight: 700; line-height: 20px; text-align: center;
-  cursor: pointer;
-  pointer-events: auto;
   box-shadow: 0 3px 8px rgba(0, 0, 0, .5);
 }
-.minimap-pin > * { rotate: 45deg; }
-.minimap-pin.active { background: var(--amber); z-index: 5; scale: 1.25; }
+.minimap-pin-label {
+  display: block;
+  transform: rotate(45deg);
+  font-size: 11px; font-weight: 700; line-height: 20px;
+  text-align: center; color: #05121f;
+}
+.minimap-pin.active { z-index: 5; }
+.minimap-pin.active .minimap-pin-shape {
+  background: var(--amber);
+  transform: rotate(-45deg) scale(1.25);
+}
 
 .minimap-controls { position: absolute; top: 10px; right: 10px; display: flex; flex-direction: column; gap: 4px; }
 .minimap-controls button {
@@ -428,4 +440,12 @@ textarea { resize: vertical; width: 100%; }
   .jobs-layout { flex-direction: column; }
   .jobs-side { width: 100%; border-right: none; border-bottom: 1px solid var(--border); max-height: 55%; }
   #jobs-map { min-height: 320px; }
+}
+
+/* объявления, которые не легли на карту */
+.job-card.no-geo { border-left-color: var(--amber); }
+.job-badge.no-geo {
+  color: var(--amber);
+  border-color: rgba(233, 185, 73, .45);
+  background: rgba(233, 185, 73, .1);
 }

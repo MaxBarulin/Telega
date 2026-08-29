@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -21,6 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from ..config import DATA_DIR
+from .parser import find_suburb
 
 CACHE_PATH = DATA_DIR / "geocache.json"
 # Только ASCII: HTTP-заголовки кириллицу не переживают (latin-1).
@@ -82,27 +84,91 @@ class Geocoder:
             self._client = httpx.AsyncClient(headers={"User-Agent": USER_AGENT})
         return self._client
 
+    # Nominatim по «Пр. Стачек 47» не находит ничего, а по «проспект Стачек 47» — находит.
+    # \s* после точки обязателен: «Индустриальный пр.64» иначе склеивается
+    # в «проспект64», и адрес перестаёт находиться.
+    ABBREVIATIONS = [
+        (r"\bпр-?кт\.?\s*|\bпр\.\s*", "проспект "),
+        (r"\bул\.\s*", "улица "),
+        (r"\bнаб\.\s*", "набережная "),
+        (r"\bш\.\s*", "шоссе "),
+        (r"\bпер\.\s*", "переулок "),
+        (r"\bб-р\b\s*", "бульвар "),
+        (r"\bпос\.\s*", "посёлок "),
+        (r"\bд\.\s*(?=\d)", ""),
+    ]
+
+    @classmethod
+    def normalize(cls, address: str) -> str:
+        """«3й Рыбацкий проезд 3» -> «3-й ...», «Пр. Стачек 47» -> «проспект Стачек 47»."""
+        value = re.sub(r"\((?:[^()]*)\)", " ", address)              # убрать скобки
+        value = re.sub(r"(?<=\d)(й|я|е|го)\b", r"-\1", value)         # 3й -> 3-й
+        for pattern, replacement in cls.ABBREVIATIONS:
+            value = re.sub(pattern, replacement, value, flags=re.IGNORECASE)
+        value = re.sub(r"\bздание\s*(?=\d)", "", value, flags=re.IGNORECASE)
+        # «Янино 1» -> «Янино-1»: посёлки с номером пишутся через дефис
+        value = re.sub(r"\b(Янино|Мурино|Колпино)\s+(\d)\b", r"\1-\2", value, flags=re.IGNORECASE)
+        value = re.sub(r"\s{2,}", " ", value)
+        return value.strip(" ,.;")
+
+    @staticmethod
+    def simplify(address: str) -> str:
+        """Убирает литеру и корпус: «16 г» -> «16», «151 к.4» -> «151»."""
+        # Разделитель обязателен, иначе «к» съедается прямо внутри «поселок».
+        value = re.sub(
+            r"[\s,]+(?:корп\.?|лит(?:ера?)?\.?)\s*\d*[А-Яа-я]?(?![А-Яа-я])",
+            "",
+            address,
+            flags=re.IGNORECASE,
+        )
+        # «9к1», «151 к.4» -> «9», «151»
+        value = re.sub(r"(\d+)\s*к\.?\s*\d+(?!\d)", r"\1", value, flags=re.IGNORECASE)
+        # «16 г» -> «16»; за буквой не должно идти цифры, иначе это корпус
+        value = re.sub(r"(\d+)\s*[А-Яа-я](?![А-Яа-я\d])", r"\1", value)
+        return re.sub(r"\s{2,}", " ", value).strip(" ,.;")
+
     def queries_for(self, metro: Optional[str], address: Optional[str]) -> List[Tuple[str, str]]:
-        """Запросы от точного к общему: адрес, затем станция метро."""
+        """
+        Запросы от точного к общему.
+
+        Дом с корпусом и литерой Nominatim часто не знает, зато знает улицу;
+        пригороды (Янино, Мурино, Кудрово) не находятся с «Санкт-Петербург»
+        в запросе, потому что административно это Ленобласть.
+        """
         queries: List[Tuple[str, str]] = []
+
         if address:
-            queries.append((f"{address}, {self.city}", "address"))
-            short = address.split(",")[0].strip()
-            if short and short != address:
-                queries.append((f"{short}, {self.city}", "address"))
+            normalized = self.normalize(address)
+            parts = [part.strip() for part in normalized.split(",") if part.strip()]
+
+            queries.append((f"{normalized}, {self.city}", "address"))
+            simple = self.simplify(normalized)
+            if simple and simple != normalized:
+                queries.append((f"{simple}, {self.city}", "address"))
+            if len(parts) > 1:
+                # «поселок Янино 1, цветной бульвар 9к1» — улица информативнее посёлка
+                queries.append((f"{parts[-1]}, {parts[0]}", "address"))
+                queries.append((f"{parts[0]}, {self.city}", "address"))
+            queries.append((normalized, "address"))  # без города — для области
+
+            # Последний шанс: населённый пункт из адреса. Точка встанет
+            # в центр посёлка, но это лучше, чем объявление без метки.
+            suburb = find_suburb(normalized)
+            if suburb:
+                queries.append((suburb, "suburb"))
+
         if metro:
             queries.append((f"метро {metro}, {self.city}", "metro"))
-            # Часть станций административно вне города (Девяткино, Кудрово):
-            # с названием города Nominatim их не находит.
             queries.append((f"метро {metro}", "metro"))
             queries.append((f"{metro}, {self.city}", "metro"))
 
         seen, unique = set(), []
         for query, source in queries:
-            if query.lower() not in seen:
-                seen.add(query.lower())
+            key = query.lower()
+            if key not in seen and len(query) > 4:
+                seen.add(key)
                 unique.append((query, source))
-        return unique
+        return unique[:9]
 
     async def lookup(self, query: str) -> Optional[Dict[str, Any]]:
         key = query.strip().lower()
