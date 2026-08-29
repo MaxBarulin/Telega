@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -33,6 +34,11 @@ class JobService:
         self._worker: Optional[asyncio.Task] = None
         self._retry_task: Optional[asyncio.Task] = None
         self._busy = False
+        # Прогресс текущей пачки: сколько сообщений взяли в разбор и сколько прошли
+        self._batch_total = 0
+        self._batch_done = 0
+        self._batch_added = 0
+        self._last_status = 0.0
 
     # ---------- жизненный цикл ----------
 
@@ -68,6 +74,9 @@ class JobService:
             "without_geo": sum(1 for job in self.store.all() if job.get("lat") is None),
             "queued": self._queue.qsize(),
             "busy": self._busy,
+            "batch_total": self._batch_total,
+            "batch_done": self._batch_done,
+            "batch_added": self._batch_added,
             "geocache": geocoder.cache_size,
             "last_error": self.last_error,
         }
@@ -112,6 +121,9 @@ class JobService:
         if not self.sources:
             raise TelegramError(self.last_error or "Не задан ни один чат-источник.")
 
+        if self._queue.empty():
+            self._batch_total = self._batch_done = self._batch_added = 0
+
         queued = 0
         for key, info in self.sources.items():
             messages = await telegram.history(key, limit=limit)
@@ -143,6 +155,7 @@ class JobService:
             return False
 
         self._queue.put_nowait((message, info, force))
+        self._batch_total += 1
         return True
 
     # ---------- обработка ----------
@@ -154,6 +167,7 @@ class JobService:
             try:
                 job = await self._process(message, info)
                 if job:
+                    self._batch_added += 1
                     hub.publish("job", job)
             except asyncio.CancelledError:
                 raise
@@ -162,14 +176,28 @@ class JobService:
                 print(f"[jobs] ошибка разбора: {exc}", flush=True)
             finally:
                 self._busy = False
+                self._batch_done += 1
                 self._queue.task_done()
+
                 if self._queue.empty():
                     self.store.save()
+                    hub.publish(
+                        "jobs.done",
+                        {"processed": self._batch_done, "added": self._batch_added},
+                    )
+                    self._batch_total = self._batch_done = self._batch_added = 0
                     hub.publish("jobs.status", self.status())
+
                     # Пачка разобрана — добираем адреса, по которым Nominatim
                     # отказал из-за лимита.
                     if self._retry_task is None or self._retry_task.done():
                         self._retry_task = asyncio.create_task(self._retry_later())
+
+                elif time.monotonic() - self._last_status > 0.4:
+                    # Без этого счётчик очереди застывает на всё время разбора:
+                    # раньше статус уходил в интерфейс только по опустошении очереди.
+                    self._last_status = time.monotonic()
+                    hub.publish("jobs.status", self.status())
 
     async def _retry_later(self, delay: float = 20.0) -> None:
         try:

@@ -67,6 +67,17 @@ async def refresh(request: RefreshRequest):
     return await jobs.refresh(limit=request.limit, force=request.force)
 
 
+@router.delete("")
+async def clear_jobs():
+    """Очистить ленту. Сами сообщения в Telegram не трогаются —
+    при следующем «Обновить» объявления разберутся заново."""
+    removed = len(jobs.store.all())
+    jobs.store.clear()
+    hub.publish("jobs.cleared", {"removed": removed})
+    hub.publish("jobs.status", jobs.status())
+    return {"ok": True, "removed": removed}
+
+
 @router.post("/geocode-missing")
 async def geocode_missing(limit: int = Query(default=60, ge=1, le=500)):
     """Повторить геокодирование объявлений, оставшихся без метки."""
