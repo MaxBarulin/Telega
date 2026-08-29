@@ -443,11 +443,13 @@ class TelegramService:
     async def format_message(self, message, chat_key: Optional[str] = None) -> Dict[str, Any]:
         sender_name = None
         sender_id = None
+        sender_username = None
         try:
             sender = message.sender or await message.get_sender()
             if sender is not None:
                 sender_id = getattr(sender, "id", None)
                 sender_name = entity_title(sender)
+                sender_username = getattr(sender, "username", None)
         except Exception:
             sender = None
 
@@ -468,6 +470,7 @@ class TelegramService:
             "out": bool(message.out),
             "sender_id": sender_id,
             "sender_name": sender_name,
+            "sender_username": sender_username,
             "reply_to_msg_id": message.reply_to.reply_to_msg_id if message.reply_to else None,
             "media_type": media_type,
             "has_media": message.media is not None,

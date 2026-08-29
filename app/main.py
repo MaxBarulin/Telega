@@ -22,7 +22,8 @@ from .config import WEB_AUTH_TOKEN, store
 from .engine import engine
 from .hub import hub
 from .llm import LLMError, llm_client
-from .routers import auth, chats, settings, ws
+from .jobs.service import jobs
+from .routers import auth, chats, jobs as jobs_router, settings, ws
 from .telegram_service import TelegramError, telegram
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -34,6 +35,18 @@ async def _preload_dialogs() -> None:
         log(f"💬 Диалогов загружено: {total}")
     except Exception as exc:
         log(f"⚠️  Не удалось загрузить список диалогов: {exc}")
+        return
+
+    # Вкладка «Подработки»: подключаем источники и разбираем последние N сообщений.
+    config = store.config.jobs
+    if not config.enabled:
+        return
+    try:
+        await jobs.start()
+        result = await jobs.refresh()
+        log(f"🧰 Подработки: источников {result['sources']}, в разбор ушло {result['queued']} сообщений")
+    except Exception as exc:
+        log(f"⚠️  Подработки: {exc}")
 
 
 def log(message: str) -> None:
@@ -46,6 +59,7 @@ def log(message: str) -> None:
 async def lifespan(app: FastAPI):
     await telegram.start()
     telegram.on_message(engine.handle_incoming)
+    telegram.on_message(jobs.handle_message)
 
     status = telegram.status()
     preload: Optional[asyncio.Task] = None
@@ -72,6 +86,7 @@ async def lifespan(app: FastAPI):
         if preload and not preload.done():
             preload.cancel()
         await engine.shutdown()
+        await jobs.stop()
         await llm_client.aclose()
         await telegram.stop()
 
@@ -115,6 +130,7 @@ async def llm_error_handler(request: Request, exc: LLMError):
 app.include_router(auth.router)
 app.include_router(chats.router)
 app.include_router(settings.router)
+app.include_router(jobs_router.router)
 app.include_router(ws.router)
 
 

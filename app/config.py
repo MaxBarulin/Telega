@@ -14,7 +14,7 @@ import os
 import tempfile
 import threading
 from pathlib import Path
-from typing import Dict, Literal, Optional
+from typing import Dict, List, Literal, Optional
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
@@ -165,11 +165,27 @@ class ChatConfig(BaseModel):
     memory_enabled: bool = True
 
 
+
+class JobsConfig(BaseModel):
+    """Вкладка «Подработки»: разбор объявлений из чатов с халтурой."""
+
+    enabled: bool = True
+    # Каналы-источники: @username или id
+    sources: List[str] = Field(default_factory=lambda: ["haltura4you"])
+    # Сколько ПОСЛЕДНИХ сообщений разбирать (10 / 20 / 50 — выбор в интерфейсе)
+    limit: int = 20
+    use_llm: bool = True
+    geocode: bool = True
+    keep: int = 500
+    min_text_length: int = 40
+
+
 class AppConfig(BaseModel):
     active_provider: str = "local"
     providers: Dict[str, Provider] = Field(default_factory=default_providers)
     generation: GenerationConfig = Field(default_factory=GenerationConfig)
     chats: Dict[str, ChatConfig] = Field(default_factory=dict)
+    jobs: JobsConfig = Field(default_factory=JobsConfig)
 
     # Поведение авто-ответчика
     debounce_seconds: float = 8.0
