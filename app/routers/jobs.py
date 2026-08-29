@@ -35,6 +35,7 @@ class RefreshRequest(BaseModel):
 async def list_jobs(
     query: Optional[str] = Query(default=None),
     min_pay: Optional[int] = Query(default=None, ge=0),
+    today: bool = Query(default=False, description="Только сегодняшние объявления"),
     only_geo: bool = Query(default=False, description="Только те, что легли на карту"),
     no_geo: bool = Query(default=False, description="Только те, что на карту не легли"),
     with_contact: bool = Query(default=False),
@@ -43,6 +44,7 @@ async def list_jobs(
     items = jobs.store.query(
         text=query,
         min_pay=min_pay,
+        today_only=today,
         only_geo=only_geo,
         no_geo=no_geo,
         with_contact=with_contact,

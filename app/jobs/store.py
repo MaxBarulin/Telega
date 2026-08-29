@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from ..config import DATA_DIR
@@ -46,12 +47,32 @@ class JobStore:
 
     # ---------- доступ ----------
 
+    @staticmethod
+    def sort_key(job: Dict[str, Any]) -> tuple:
+        """
+        Ключ сортировки — разобранное время, а не строка.
+
+        Со вторым источником даты приходят вперемешку, и сравнение строк
+        сломалось бы на любой дате без часового пояса: «...T18:02:00»
+        и «...T16:43:18+00:00» — это одно и то же время в разных записях.
+        """
+        raw = job.get("date")
+        stamp = 0.0
+        if raw:
+            try:
+                parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    # Дату без пояса браузер (Date.parse) считает местной —
+                    # трактуем так же, иначе сервер и интерфейс разойдутся
+                    # в порядке на величину часового пояса.
+                    parsed = parsed.astimezone()
+                stamp = parsed.timestamp()
+            except ValueError:
+                stamp = 0.0
+        return (stamp, job.get("message_id") or 0)
+
     def all(self) -> List[Dict[str, Any]]:
-        return sorted(
-            self._items.values(),
-            key=lambda job: (job.get("date") or "", job.get("message_id") or 0),
-            reverse=True,
-        )
+        return sorted(self._items.values(), key=self.sort_key, reverse=True)
 
     def get(self, job_id: str) -> Optional[Dict[str, Any]]:
         return self._items.get(job_id)
@@ -78,19 +99,29 @@ class JobStore:
 
     # ---------- выборка ----------
 
+    @staticmethod
+    def today_start() -> float:
+        """Полночь по местному времени: «сегодня» пользователь считает по себе."""
+        now = datetime.now().astimezone()
+        return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
     def query(
         self,
         text: Optional[str] = None,
         min_pay: Optional[int] = None,
+        today_only: bool = False,
         only_geo: bool = False,
         no_geo: bool = False,
         with_contact: bool = False,
         limit: int = 200,
     ) -> List[Dict[str, Any]]:
         needle = (text or "").strip().lower()
+        since = self.today_start() if today_only else None
         result: List[Dict[str, Any]] = []
 
         for job in self.all():
+            if since is not None and self.sort_key(job)[0] < since:
+                continue
             if min_pay and (job.get("pay_amount") or 0) < min_pay:
                 continue
             if only_geo and job.get("lat") is None:
