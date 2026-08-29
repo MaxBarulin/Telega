@@ -7,7 +7,7 @@ from typing import Any, Dict
 
 from fastapi import APIRouter, HTTPException
 
-from ..config import Provider, store
+from ..config import DEFAULT_SYSTEM_PROMPT, Provider, store
 from ..hub import hub
 from ..llm import llm_client
 from ..schemas import BehaviourUpdate, GenerationUpdate, ProviderCreate, ProviderUpdate
@@ -36,6 +36,7 @@ def snapshot() -> Dict[str, Any]:
         "active_provider": config.active_provider,
         "providers": [provider_public(p) for p in config.providers.values()],
         "generation": config.generation.model_dump(),
+        "default_system_prompt": DEFAULT_SYSTEM_PROMPT,
         "behaviour": {
             "debounce_seconds": config.debounce_seconds,
             "reply_jitter_seconds": config.reply_jitter_seconds,

@@ -702,6 +702,11 @@ function bindEvents() {
   $('btn-settings').onclick = () => show('settings-modal', true);
   $('btn-test').onclick = () => testProvider();
   $('btn-save-settings').onclick = saveSettings;
+  $('btn-default-prompt').onclick = () => {
+    if (!state.settings || !state.settings.default_system_prompt) return;
+    $('gen-prompt').value = state.settings.default_system_prompt;
+    toast('Стандартный промпт подставлен — не забудьте «Сохранить»');
+  };
   $('provider-select').onchange = (event) => patchBehaviour({ active_provider: event.target.value });
 
   document.querySelectorAll('[data-close]').forEach((button) => {

@@ -22,6 +22,14 @@ from .style import StyleProfile, analyze, humanize, split_reply, style_block
 from .telegram_service import TelegramError, entity_title, telegram
 
 MAX_SUGGESTIONS = 200
+
+# Одно длинное сообщение (пересланная статья, разбор от нейросети) легко занимает
+# больше всей остальной переписки: в живом чате встречались 12 600 символов при
+# 17 000 во всей истории. Модель считает такой текст и темой разговора, и образцом
+# того, «как я пишу», — ответы уезжают в сторону. Поэтому режем и сообщение, и всю
+# историю целиком, всегда сохраняя свежий хвост.
+MAX_MESSAGE_CHARS = 600
+MAX_HISTORY_CHARS = 6000
 TYPING_CHARS_PER_SECOND = 18.0
 MAX_TYPING_SECONDS = 8.0
 
@@ -147,6 +155,21 @@ class ReplyEngine:
         messages, _ = await self.build_context(chat_key)
         return messages
 
+    @staticmethod
+    def _fit_history(blocks: List[Dict[str, str]]) -> List[Dict[str, str]]:
+        """Оставляет свежий хвост переписки в пределах бюджета символов."""
+        kept: List[Dict[str, str]] = []
+        budget = MAX_HISTORY_CHARS
+        for block in reversed(blocks):
+            size = len(block["content"])
+            if kept and size > budget:
+                break
+            kept.append(block)
+            budget -= size
+        kept.reverse()
+        return kept or blocks[-1:]
+
+
     async def build_context(self, chat_key: str) -> tuple[List[Dict[str, str]], StyleProfile]:
         """Сообщения для LLM + профиль стиля владельца аккаунта."""
         config = store.config
@@ -158,6 +181,16 @@ class ReplyEngine:
 
         system = config.prompt_for(chat_key)
         system += f"\n\nСобеседник: {title}. Ты пишешь от лица: {my_name}."
+        # Пользовательский промпт часто описывает только манеру («отвечай в стиле…»),
+        # и без описания самой задачи модель выдаёт стилистически похожий, но
+        # не относящийся к разговору текст. Каркас задачи добавляем всегда.
+        system += (
+            "\n\nЗадача: продолжить переписку — написать ОДНО следующее сообщение"
+            " в ответ на последнюю реплику собеседника."
+            " Отвечай по существу именно последнего сообщения, не пересказывай историю"
+            " и не повторяй уже сказанное. История ниже дана только для контекста."
+            " Выведи только текст сообщения, без пояснений, без кавычек и без подписи."
+        )
 
         # Стиль снимаем с собственных сообщений в этом же чате: с разными людьми
         # человек пишет по-разному.
@@ -178,6 +211,9 @@ class ReplyEngine:
                 text = f"[{item.get('media_type') or 'вложение'}]"
             if not text:
                 continue
+            if len(text) > MAX_MESSAGE_CHARS:
+                text = text[:MAX_MESSAGE_CHARS].rsplit(" ", 1)[0] + " […]"
+
 
             role = "assistant" if item["out"] else "user"
             if is_group and role == "user":
@@ -190,6 +226,21 @@ class ReplyEngine:
 
         if len(messages) == 1:
             raise LLMError("В чате нет сообщений для контекста.")
+
+        messages = [messages[0]] + self._fit_history(messages[1:])
+
+        # Последняя реплика собеседника теряется в хвосте длинной истории
+        # (в живой переписке это сотни коротких «ок» и «ага»), поэтому
+        # повторяем её отдельно — это заметно повышает попадание в тему.
+        if messages[-1]["role"] == "user":
+            last = messages[-1]["content"].strip()
+            if len(last) > 400:
+                last = last[-400:]
+            messages.append({
+                "role": "system",
+                "content": f"Последнее сообщение собеседника, на которое нужно ответить:\n{last}",
+            })
+
         return messages, profile
 
     async def generate(
