@@ -149,7 +149,23 @@ async def index():
     return FileResponse(STATIC_DIR / "index.html")
 
 
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+class RevalidatingStatic(StaticFiles):
+    """
+    Отдаёт статику с Cache-Control: no-cache.
+
+    Браузер иначе держит старые app.js/jobs.js после обновления кода, и
+    интерфейс падает на функциях, которых в его копии ещё нет. no-cache не
+    запрещает кэш, а требует проверять актуальность — ответы остаются
+    дешёвыми (304), но всегда свежими.
+    """
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/static", RevalidatingStatic(directory=str(STATIC_DIR)), name="static")
 
 
 if __name__ == "__main__":

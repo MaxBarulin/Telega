@@ -68,6 +68,13 @@ function initials(title) {
   return (title || '?').trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join('').toUpperCase();
 }
 
+function formatFullTime(iso) {
+  if (!iso) return '';
+  return new Date(iso).toLocaleString('ru-RU', {
+    day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
+  });
+}
+
 function formatTime(iso) {
   if (!iso) return '';
   const date = new Date(iso);
