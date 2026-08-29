@@ -1,0 +1,327 @@
+/* Вкладка «Подработки»: карточки объявлений и карта. */
+
+const jobsState = {
+  items: [],
+  map: null,
+  activeId: null,
+  filter: '',
+  minPay: 0,
+  onlyGeo: false,
+  withContact: false,
+  searchTimer: null,
+  status: null,
+};
+
+/* ---------- загрузка ---------- */
+
+async function loadJobs() {
+  const params = new URLSearchParams({ limit: '300' });
+  if (jobsState.filter) params.set('query', jobsState.filter);
+  if (jobsState.minPay) params.set('min_pay', String(jobsState.minPay));
+  if (jobsState.onlyGeo) params.set('only_geo', '1');
+  if (jobsState.withContact) params.set('with_contact', '1');
+
+  try {
+    const data = await api('GET', `/api/jobs?${params}`);
+    jobsState.items = data.jobs;
+    applyJobsStatus(data.status);
+    renderJobs();
+  } catch (error) {
+    toast(`Подработки: ${error.message}`, 'error');
+  }
+}
+
+async function refreshJobs() {
+  const limit = Number($('jobs-limit').value);
+  const button = $('jobs-refresh');
+  button.disabled = true;
+  button.textContent = 'Читаю…';
+  try {
+    const result = await api('POST', '/api/jobs/refresh', { limit });
+    toast(`Разбираю ${result.queued} сообщений из ${result.sources} чата(ов)`, 'ok');
+    await loadJobs();
+  } catch (error) {
+    toast(`Подработки: ${error.message}`, 'error');
+  } finally {
+    button.disabled = false;
+    button.textContent = 'Обновить';
+  }
+}
+
+function applyJobsStatus(status) {
+  if (!status) return;
+  jobsState.status = status;
+  $('jobs-limit').value = String(status.limit);
+  $('jobs-use-llm').checked = status.use_llm;
+  $('jobs-geocode').checked = status.geocode;
+  $('jobs-sources').value = (status.configured_sources || []).join(', ');
+
+  const parts = [`${status.total} объявлений`];
+  if (status.queued) parts.push(`в очереди ${status.queued}`);
+  if (status.busy) parts.push('разбираю…');
+  const names = (status.sources || []).map((s) => s.title).join(', ');
+  if (names) parts.push(names);
+  if (status.last_error) parts.push(`⚠ ${status.last_error}`);
+  $('jobs-status').textContent = parts.join(' · ');
+}
+
+/* ---------- отрисовка ---------- */
+
+function renderJobs() {
+  const list = $('jobs-list');
+  list.textContent = '';
+
+  if (!jobsState.items.length) {
+    const empty = document.createElement('div');
+    empty.className = 'list-note';
+    empty.textContent = jobsState.filter ? 'ничего не найдено' : 'объявлений пока нет — нажмите «Обновить»';
+    list.appendChild(empty);
+  }
+
+  jobsState.items.forEach((job) => list.appendChild(jobCard(job)));
+  syncMarkers();
+}
+
+function badge(text, kind) {
+  const node = document.createElement('span');
+  node.className = 'job-badge' + (kind ? ` ${kind}` : '');
+  node.textContent = text;
+  return node;
+}
+
+function payLabel(job) {
+  if (!job.pay_amount) return job.pay || null;
+  let text = `${job.pay_amount.toLocaleString('ru-RU')} ₽`;
+  if (job.pay_hours) text += ` / ${job.pay_hours}ч`;
+  if (job.pay_hourly) text += ` · ${job.pay_hourly} ₽/час`;
+  return text;
+}
+
+function contactLink(contact) {
+  const node = document.createElement('a');
+  node.className = 'job-contact';
+  node.target = '_blank';
+  node.rel = 'noreferrer';
+  node.textContent = contact;
+  if (contact.startsWith('@')) node.href = `https://t.me/${contact.slice(1)}`;
+  else if (contact.startsWith('tg://')) node.href = contact;
+  else node.href = `tel:${contact.replace(/[^\d+]/g, '')}`;
+  return node;
+}
+
+function jobCard(job) {
+  const card = document.createElement('article');
+  card.className = 'job-card' + (job.id === jobsState.activeId ? ' active' : '');
+  card.dataset.id = job.id;
+  card.onclick = () => focusJob(job.id, true);
+
+  const head = document.createElement('div');
+  head.className = 'job-head';
+  const author = document.createElement('span');
+  author.className = 'job-author';
+  author.textContent = job.author || job.chat_title || 'Объявление';
+  const time = document.createElement('span');
+  time.className = 'job-time';
+  time.textContent = formatTime(job.date);
+  head.append(author, time);
+
+  const badges = document.createElement('div');
+  badges.className = 'job-badges';
+  const pay = payLabel(job);
+  if (pay) badges.appendChild(badge(`💰 ${pay}`, 'pay'));
+  if (job.when) badges.appendChild(badge(`🕘 ${job.when}`));
+  if (job.duration) badges.appendChild(badge(`📆 ${job.duration}`));
+  if (job.schedule) badges.appendChild(badge(`🗓 ${job.schedule}`));
+  if (job.people) badges.appendChild(badge(`👥 ${job.people}`));
+
+  const place = document.createElement('div');
+  place.className = 'job-place';
+  if (job.place) {
+    place.textContent = `📍 ${job.place}`;
+    if (job.lat) {
+      const onMap = document.createElement('button');
+      onMap.className = 'link-button';
+      onMap.textContent = 'на карте';
+      onMap.onclick = (event) => { event.stopPropagation(); focusJob(job.id, true, true); };
+      place.appendChild(onMap);
+    } else if (job.geo_status === 'failed') {
+      place.appendChild(badge('не нашлось на карте', 'muted'));
+    }
+  } else {
+    place.textContent = '📍 место не указано';
+    place.classList.add('muted-text');
+  }
+
+  const summary = document.createElement('p');
+  summary.className = 'job-summary';
+  summary.textContent = job.summary || (job.text || '').slice(0, 200);
+
+  const contacts = document.createElement('div');
+  contacts.className = 'job-contacts';
+  (job.contacts || []).slice(0, 4).forEach((contact) => contacts.appendChild(contactLink(contact)));
+  if (!job.contacts?.length && job.dm_only) contacts.appendChild(badge('писать в лс', 'muted'));
+
+  const actions = document.createElement('div');
+  actions.className = 'job-actions';
+  if (job.link) {
+    const open = document.createElement('a');
+    open.className = 'link-button';
+    open.href = job.link;
+    open.target = '_blank';
+    open.rel = 'noreferrer';
+    open.textContent = 'в Telegram';
+    open.onclick = (event) => event.stopPropagation();
+    actions.appendChild(open);
+  }
+  const full = document.createElement('button');
+  full.className = 'link-button';
+  full.textContent = 'исходник';
+  full.onclick = (event) => {
+    event.stopPropagation();
+    card.classList.toggle('expanded');
+    full.textContent = card.classList.contains('expanded') ? 'свернуть' : 'исходник';
+  };
+  const again = document.createElement('button');
+  again.className = 'link-button';
+  again.textContent = 'перечитать';
+  again.onclick = async (event) => {
+    event.stopPropagation();
+    try {
+      const updated = await api('POST', `/api/jobs/${encodeURIComponent(job.id)}/reparse`);
+      upsertJob(updated);
+    } catch (error) { toast(error.message, 'error'); }
+  };
+  const hide = document.createElement('button');
+  hide.className = 'link-button danger';
+  hide.textContent = 'скрыть';
+  hide.onclick = async (event) => {
+    event.stopPropagation();
+    try {
+      await api('DELETE', `/api/jobs/${encodeURIComponent(job.id)}`);
+      jobsState.items = jobsState.items.filter((item) => item.id !== job.id);
+      renderJobs();
+    } catch (error) { toast(error.message, 'error'); }
+  };
+  actions.append(full, again, hide);
+
+  const raw = document.createElement('pre');
+  raw.className = 'job-raw';
+  raw.textContent = job.text || '';
+
+  card.append(head, badges, place, summary);
+  if (contacts.childNodes.length) card.appendChild(contacts);
+  card.append(actions, raw);
+  return card;
+}
+
+/* ---------- карта ---------- */
+
+function ensureMap() {
+  if (jobsState.map) return jobsState.map;
+  jobsState.map = new MiniMap($('jobs-map'));
+  jobsState.map.onSelect((marker) => focusJob(marker.id, false));
+  return jobsState.map;
+}
+
+function syncMarkers() {
+  if (!jobsState.map) return;
+  const markers = jobsState.items
+    .filter((job) => job.lat && job.lon)
+    .map((job, index) => ({
+      id: job.id,
+      lat: job.lat,
+      lon: job.lon,
+      label: String(index + 1),
+      title: `${job.place || ''} · ${payLabel(job) || ''}`.trim(),
+    }));
+  jobsState.map.setMarkers(markers);
+  jobsState.map.setActive(jobsState.activeId);
+}
+
+function focusJob(jobId, fromList, pan) {
+  jobsState.activeId = jobId;
+  const job = jobsState.items.find((item) => item.id === jobId);
+
+  document.querySelectorAll('#jobs-list .job-card').forEach((card) => {
+    card.classList.toggle('active', card.dataset.id === jobId);
+  });
+  if (jobsState.map) jobsState.map.setActive(jobId);
+
+  if (job && job.lat && (pan || !fromList)) {
+    ensureMap().setView(job.lat, job.lon, Math.max(jobsState.map.zoom, 14));
+  }
+  if (!fromList) {
+    const card = document.querySelector(`#jobs-list .job-card[data-id="${CSS.escape(jobId)}"]`);
+    if (card) card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+}
+
+/* ---------- события ---------- */
+
+function upsertJob(job) {
+  if (!job) return;
+  const index = jobsState.items.findIndex((item) => item.id === job.id);
+  if (index >= 0) jobsState.items[index] = job;
+  else jobsState.items.unshift(job);
+  jobsState.items.sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  renderJobs();
+}
+
+function handleJobEvent(event) {
+  if (event.type === 'job') { upsertJob(event.data); return true; }
+  if (event.type === 'job.removed') {
+    jobsState.items = jobsState.items.filter((item) => item.id !== event.data.id);
+    renderJobs();
+    return true;
+  }
+  if (event.type === 'jobs.status') { applyJobsStatus(event.data); return true; }
+  return false;
+}
+
+/* ---------- вкладки ---------- */
+
+function switchTab(tab) {
+  document.querySelectorAll('#tabs .tab').forEach((button) => {
+    button.classList.toggle('active', button.dataset.tab === tab);
+  });
+  $('view-chats').classList.toggle('hidden', tab !== 'chats');
+  $('view-jobs').classList.toggle('hidden', tab !== 'jobs');
+
+  if (tab === 'jobs') {
+    ensureMap().render();
+    if (!jobsState.items.length) loadJobs();
+  }
+}
+
+function initJobs() {
+  $('tabs').onclick = (event) => {
+    const button = event.target.closest('.tab');
+    if (button) switchTab(button.dataset.tab);
+  };
+
+  $('jobs-refresh').onclick = refreshJobs;
+  $('jobs-fit').onclick = () => ensureMap().fit();
+
+  $('jobs-search').oninput = (event) => {
+    jobsState.filter = event.target.value.trim();
+    clearTimeout(jobsState.searchTimer);
+    jobsState.searchTimer = setTimeout(loadJobs, 250);
+  };
+  $('jobs-min-pay').onchange = (event) => { jobsState.minPay = Number(event.target.value) || 0; loadJobs(); };
+  $('jobs-only-geo').onchange = (event) => { jobsState.onlyGeo = event.target.checked; loadJobs(); };
+  $('jobs-with-contact').onchange = (event) => { jobsState.withContact = event.target.checked; loadJobs(); };
+
+  const patch = async (payload) => {
+    try {
+      applyJobsStatus(await api('PATCH', '/api/jobs/settings', payload));
+    } catch (error) { toast(error.message, 'error'); }
+  };
+  $('jobs-use-llm').onchange = (event) => patch({ use_llm: event.target.checked });
+  $('jobs-geocode').onchange = (event) => patch({ geocode: event.target.checked });
+  $('jobs-limit').onchange = (event) => patch({ limit: Number(event.target.value) });
+  $('jobs-sources-save').onclick = () => patch({
+    sources: $('jobs-sources').value.split(',').map((s) => s.trim()).filter(Boolean),
+  });
+}
+
+initJobs();
