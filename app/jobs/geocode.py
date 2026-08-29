@@ -4,8 +4,16 @@
 
 Ключ не нужен, но у сервиса жёсткие правила: не чаще запроса в секунду
 и обязательный User-Agent. Поэтому запросы идут строго по очереди, а всё
-найденное складывается в data/geocache.json — повторно один и тот же адрес
-не спрашиваем никогда.
+найденное складывается в data/geocache.json.
+
+Два важных отличия от наивного кэша:
+
+* «не найдено» живёт сутки, а не вечно. Иначе одна неудачная формулировка
+  адреса запоминается навсегда, и объявление уже никогда не встанет на карту,
+  даже когда разбор адресов улучшится.
+* сетевая ошибка и отказ по лимиту — это НЕ «адреса не существует».
+  Такие ответы не кэшируются, помечаются отдельным статусом и повторяются
+  позже: при пакетном разборе Nominatim легко отвечает 429.
 """
 
 from __future__ import annotations
@@ -16,7 +24,6 @@ import os
 import re
 import tempfile
 import time
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -27,31 +34,47 @@ from .parser import find_suburb
 CACHE_PATH = DATA_DIR / "geocache.json"
 # Только ASCII: HTTP-заголовки кириллицу не переживают (latin-1).
 USER_AGENT = "telegram-llm-bridge/2.0 (personal tool)"
-MIN_INTERVAL = 1.1  # правила Nominatim: не чаще 1 запроса в секунду
+MIN_INTERVAL = 1.2          # правила Nominatim: не чаще 1 запроса в секунду
+NEGATIVE_TTL = 24 * 3600    # сколько помнить «не найдено»
+RETRY_DELAYS = (2.0, 6.0)   # паузы перед повторами при ошибке/лимите
 
 # Санкт-Петербург и ближайшие пригороды — чтобы «Пражская» не уехала в Прагу.
 SPB_VIEWBOX = "29.42,60.25,30.85,59.60"
 
+OK, EMPTY, ERROR = "ok", "empty", "error"
+
 
 class Geocoder:
     def __init__(self) -> None:
-        self._cache: Dict[str, Any] = self._load()
+        self._cache: Dict[str, Dict[str, Any]] = {}
         self._lock = asyncio.Lock()
         self._last_call = 0.0
         self._client: Optional[httpx.AsyncClient] = None
         self.enabled = True
         self.endpoint = "https://nominatim.openstreetmap.org/search"
         self.city = "Санкт-Петербург"
+        self.last_error: Optional[str] = None
+        self._load()
 
     # ---------- кэш ----------
 
-    def _load(self) -> Dict[str, Any]:
-        if CACHE_PATH.exists():
-            try:
-                return json.loads(CACHE_PATH.read_text(encoding="utf-8"))
-            except Exception:
-                return {}
-        return {}
+    def _load(self) -> None:
+        if not CACHE_PATH.exists():
+            return
+        try:
+            raw = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return
+
+        for key, value in raw.items():
+            if isinstance(value, dict) and "result" in value:
+                self._cache[key] = value                       # текущий формат
+            elif isinstance(value, dict) and "lat" in value:
+                self._cache[key] = {"result": value, "ts": time.time()}
+            elif value is None:
+                # Старые «не найдено» без отметки времени: считаем протухшими,
+                # чтобы адреса переспросились после улучшения разбора.
+                self._cache[key] = {"result": None, "ts": 0.0}
 
     def _save(self) -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -64,13 +87,42 @@ class Geocoder:
             if os.path.exists(tmp):
                 os.unlink(tmp)
 
+    def _cached(self, key: str) -> Optional[Dict[str, Any]]:
+        entry = self._cache.get(key)
+        if entry is None:
+            return None
+        if entry["result"] is None and time.time() - entry.get("ts", 0) > NEGATIVE_TTL:
+            self._cache.pop(key, None)   # «не найдено» протухло — спросим заново
+            return None
+        return entry
+
     @property
     def cache_size(self) -> int:
         return len(self._cache)
 
+    @property
+    def negative_count(self) -> int:
+        return sum(1 for entry in self._cache.values() if entry["result"] is None)
+
     def forget(self, query: str) -> None:
         self._cache.pop(query.strip().lower(), None)
         self._save()
+
+    def forget_all(self, metro: Optional[str], address: Optional[str]) -> int:
+        """
+        Забыть все варианты запроса для объявления.
+
+        У неудачных объявлений geo_query пустой, поэтому чистить кэш только
+        по нему бессмысленно — «перечитать» упиралось в тот же отрицательный
+        ответ и метка не появлялась.
+        """
+        removed = 0
+        for query, _ in self.queries_for(metro, address):
+            if self._cache.pop(query.strip().lower(), None) is not None:
+                removed += 1
+        if removed:
+            self._save()
+        return removed
 
     # ---------- запросы ----------
 
@@ -85,8 +137,7 @@ class Geocoder:
         return self._client
 
     # Nominatim по «Пр. Стачек 47» не находит ничего, а по «проспект Стачек 47» — находит.
-    # \s* после точки обязателен: «Индустриальный пр.64» иначе склеивается
-    # в «проспект64», и адрес перестаёт находиться.
+    # \s* после точки обязателен, иначе «Индустриальный пр.64» склеится в «проспект64».
     ABBREVIATIONS = [
         (r"\bпр-?кт\.?\s*|\bпр\.\s*", "проспект "),
         (r"\bул\.\s*", "улица "),
@@ -101,8 +152,8 @@ class Geocoder:
     @classmethod
     def normalize(cls, address: str) -> str:
         """«3й Рыбацкий проезд 3» -> «3-й ...», «Пр. Стачек 47» -> «проспект Стачек 47»."""
-        value = re.sub(r"\((?:[^()]*)\)", " ", address)              # убрать скобки
-        value = re.sub(r"(?<=\d)(й|я|е|го)\b", r"-\1", value)         # 3й -> 3-й
+        value = re.sub(r"\((?:[^()]*)\)", " ", address)               # убрать скобки
+        value = re.sub(r"(?<=\d)(й|я|е|го)\b", r"-\1", value)          # 3й -> 3-й
         for pattern, replacement in cls.ABBREVIATIONS:
             value = re.sub(pattern, replacement, value, flags=re.IGNORECASE)
         value = re.sub(r"\bздание\s*(?=\d)", "", value, flags=re.IGNORECASE)
@@ -121,9 +172,7 @@ class Geocoder:
             address,
             flags=re.IGNORECASE,
         )
-        # «9к1», «151 к.4» -> «9», «151»
         value = re.sub(r"(\d+)\s*к\.?\s*\d+(?!\d)", r"\1", value, flags=re.IGNORECASE)
-        # «16 г» -> «16»; за буквой не должно идти цифры, иначе это корпус
         value = re.sub(r"(\d+)\s*[А-Яа-я](?![А-Яа-я\d])", r"\1", value)
         return re.sub(r"\s{2,}", " ", value).strip(" ,.;")
 
@@ -146,13 +195,12 @@ class Geocoder:
             if simple and simple != normalized:
                 queries.append((f"{simple}, {self.city}", "address"))
             if len(parts) > 1:
-                # «поселок Янино 1, цветной бульвар 9к1» — улица информативнее посёлка
                 queries.append((f"{parts[-1]}, {parts[0]}", "address"))
                 queries.append((f"{parts[0]}, {self.city}", "address"))
             queries.append((normalized, "address"))  # без города — для области
 
-            # Последний шанс: населённый пункт из адреса. Точка встанет
-            # в центр посёлка, но это лучше, чем объявление без метки.
+            # Последний шанс: населённый пункт. Точка встанет в центр посёлка,
+            # но это лучше, чем объявление без метки.
             suburb = find_suburb(normalized)
             if suburb:
                 queries.append((suburb, "suburb"))
@@ -170,65 +218,91 @@ class Geocoder:
                 unique.append((query, source))
         return unique[:9]
 
-    async def lookup(self, query: str) -> Optional[Dict[str, Any]]:
+    async def _request(self, query: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Один запрос к Nominatim: ok / empty / error."""
+        http = await self._http()
+        try:
+            response = await http.get(
+                self.endpoint,
+                params={
+                    "q": query,
+                    "format": "jsonv2",
+                    "limit": 1,
+                    "countrycodes": "ru",
+                    "viewbox": SPB_VIEWBOX,
+                    "bounded": 1,
+                    "accept-language": "ru",
+                },
+                timeout=20.0,
+            )
+        except httpx.HTTPError as exc:
+            return ERROR, {"message": f"сеть: {exc}"}
+        finally:
+            self._last_call = time.monotonic()
+
+        if response.status_code in (403, 429) or response.status_code >= 500:
+            return ERROR, {"message": f"HTTP {response.status_code} (лимит Nominatim)"}
+        if response.status_code != 200:
+            return ERROR, {"message": f"HTTP {response.status_code}"}
+
+        try:
+            data = response.json()
+        except json.JSONDecodeError as exc:
+            return ERROR, {"message": f"ответ не JSON: {exc}"}
+
+        if not data:
+            return EMPTY, None
+        item = data[0]
+        return OK, {
+            "lat": float(item["lat"]),
+            "lon": float(item["lon"]),
+            "display_name": item.get("display_name"),
+        }
+
+    async def lookup(self, query: str) -> Tuple[str, Optional[Dict[str, Any]]]:
         key = query.strip().lower()
         if not key:
-            return None
-        if key in self._cache:
-            return self._cache[key]
+            return EMPTY, None
+        cached = self._cached(key)
+        if cached is not None:
+            return (OK, cached["result"]) if cached["result"] else (EMPTY, None)
         if not self.enabled:
-            return None
+            return EMPTY, None
 
         async with self._lock:
             # Пока ждали очередь, адрес мог появиться в кэше.
-            if key in self._cache:
-                return self._cache[key]
+            cached = self._cached(key)
+            if cached is not None:
+                return (OK, cached["result"]) if cached["result"] else (EMPTY, None)
 
-            delay = MIN_INTERVAL - (time.monotonic() - self._last_call)
-            if delay > 0:
-                await asyncio.sleep(delay)
+            status, payload = ERROR, None
+            for attempt in range(len(RETRY_DELAYS) + 1):
+                delay = MIN_INTERVAL - (time.monotonic() - self._last_call)
+                if delay > 0:
+                    await asyncio.sleep(delay)
 
-            result: Optional[Dict[str, Any]] = None
-            try:
-                http = await self._http()
-                response = await http.get(
-                    self.endpoint,
-                    params={
-                        "q": query,
-                        "format": "jsonv2",
-                        "limit": 1,
-                        "countrycodes": "ru",
-                        "viewbox": SPB_VIEWBOX,
-                        "bounded": 1,
-                        "accept-language": "ru",
-                    },
-                    timeout=20.0,
-                )
-                self._last_call = time.monotonic()
-                response.raise_for_status()
-                data = response.json()
-                if data:
-                    item = data[0]
-                    result = {
-                        "lat": float(item["lat"]),
-                        "lon": float(item["lon"]),
-                        "display_name": item.get("display_name"),
-                    }
-            except Exception as exc:
-                # Отрицательный ответ не кэшируем: сеть могла просто отвалиться.
-                print(f"[geocode] {query}: {exc}", flush=True)
-                self._last_call = time.monotonic()
-                return None
+                status, payload = await self._request(query)
+                if status != ERROR:
+                    break
+                if attempt < len(RETRY_DELAYS):
+                    # 429 от Nominatim лечится паузой, а не отказом от адреса.
+                    await asyncio.sleep(RETRY_DELAYS[attempt])
 
-            self._cache[key] = result  # в т.ч. None — «такого адреса нет»
+            if status == ERROR:
+                self.last_error = (payload or {}).get("message")
+                print(f"[geocode] {query}: {self.last_error}", flush=True)
+                return ERROR, None      # НЕ кэшируем: адрес может существовать
+
+            self._cache[key] = {"result": payload if status == OK else None, "ts": time.time()}
             self._save()
-            return result
+            return status, payload
 
     async def resolve(self, metro: Optional[str], address: Optional[str]) -> Dict[str, Any]:
-        """Возвращает координаты и то, по какому запросу они найдены."""
+        """Координаты и то, по какому запросу они найдены."""
+        had_error = False
         for query, source in self.queries_for(metro, address):
-            found = await self.lookup(query)
-            if found:
+            status, found = await self.lookup(query)
+            if status == OK and found:
                 return {
                     "lat": found["lat"],
                     "lon": found["lon"],
@@ -236,7 +310,17 @@ class Geocoder:
                     "geo_source": source,
                     "geo_status": "ok",
                 }
-        return {"lat": None, "lon": None, "geo_query": None, "geo_source": None, "geo_status": "failed"}
+            if status == ERROR:
+                had_error = True
+
+        return {
+            "lat": None,
+            "lon": None,
+            "geo_query": None,
+            "geo_source": None,
+            # error — «сервис не ответил, надо повторить», failed — «такого адреса нет»
+            "geo_status": "error" if had_error else "failed",
+        }
 
 
 geocoder = Geocoder()

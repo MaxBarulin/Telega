@@ -59,6 +59,7 @@ function applyJobsStatus(status) {
   $('jobs-sources').value = (status.configured_sources || []).join(', ');
 
   const parts = [`${status.total} объявлений`];
+  if (status.without_geo) parts.push(`без метки ${status.without_geo}`);
   if (status.queued) parts.push(`в очереди ${status.queued}`);
   if (status.busy) parts.push('разбираю…');
   const names = (status.sources || []).map((s) => s.title).join(', ');
@@ -82,11 +83,6 @@ function renderJobs() {
 
   jobsState.items.forEach((job) => list.appendChild(jobCard(job)));
 
-  const missing = jobsState.items.filter((job) => !job.lat).length;
-  if (missing) {
-    const note = $('jobs-status');
-    note.textContent = `${note.textContent} · без метки: ${missing}`;
-  }
   syncMarkers();
 }
 
@@ -311,6 +307,19 @@ function initJobs() {
   };
 
   $('jobs-refresh').onclick = refreshJobs;
+  $('jobs-geocode-missing').onclick = async () => {
+    const button = $('jobs-geocode-missing');
+    button.disabled = true;
+    button.textContent = 'Ищу адреса…';
+    try {
+      const result = await api('POST', '/api/jobs/geocode-missing');
+      toast(result.fixed
+        ? `Нашлось на карте: ${result.fixed} из ${result.checked}`
+        : `Проверено ${result.checked}, новых координат нет`, result.fixed ? 'ok' : '');
+      await loadJobs();
+    } catch (error) { toast(error.message, 'error'); }
+    finally { button.disabled = false; button.textContent = 'Догеокодировать'; }
+  };
   $('jobs-fit').onclick = () => ensureMap().fit();
 
   $('jobs-search').oninput = (event) => {

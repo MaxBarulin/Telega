@@ -65,6 +65,12 @@ async def refresh(request: RefreshRequest):
     return await jobs.refresh(limit=request.limit, force=request.force)
 
 
+@router.post("/geocode-missing")
+async def geocode_missing(limit: int = Query(default=60, ge=1, le=500)):
+    """Повторить геокодирование объявлений, оставшихся без метки."""
+    return await jobs.geocode_missing(limit=limit)
+
+
 @router.post("/sources/resolve")
 async def resolve_sources():
     return {"sources": await jobs.resolve_sources(), "error": jobs.last_error}
