@@ -39,6 +39,9 @@ class JobService:
         self._batch_done = 0
         self._batch_added = 0
         self._last_status = 0.0
+        # Сколько объявлений в пачке модель не осилила и разобрали регулярками
+        self._llm_failures = 0
+        self._llm_off_for_batch = False
 
     # ---------- жизненный цикл ----------
 
@@ -77,6 +80,9 @@ class JobService:
             "batch_total": self._batch_total,
             "batch_done": self._batch_done,
             "batch_added": self._batch_added,
+            "llm_failures": self._llm_failures,
+            "llm_off_for_batch": self._llm_off_for_batch,
+            "refresh_on_start": cfg.refresh_on_start,
             "geocache": geocoder.cache_size,
             "last_error": self.last_error,
         }
@@ -123,6 +129,8 @@ class JobService:
 
         if self._queue.empty():
             self._batch_total = self._batch_done = self._batch_added = 0
+            self._llm_failures = 0
+            self._llm_off_for_batch = False
 
         queued = 0
         for key, info in self.sources.items():
@@ -186,6 +194,8 @@ class JobService:
                         {"processed": self._batch_done, "added": self._batch_added},
                     )
                     self._batch_total = self._batch_done = self._batch_added = 0
+                    self._llm_failures = 0
+                    self._llm_off_for_batch = False
                     hub.publish("jobs.status", self.status())
 
                     # Пачка разобрана — добираем адреса, по которым Nominatim
@@ -236,10 +246,14 @@ class JobService:
         self.store.put(job)
         return job
 
+    # Столько неудач подряд — и на оставшуюся пачку модель отключается:
+    # 35 бесполезных запросов подряд не нужны ни локальной модели, ни платной.
+    LLM_STRIKES = 3
+
     async def _enrich(self, text: str, rules: ParsedJob) -> ParsedJob:
         """Пробуем уточнить разбор моделью; если не вышло — остаются регулярки."""
         provider = config_store.config.provider()
-        if provider is None:
+        if provider is None or self._llm_off_for_batch:
             return rules
         try:
             raw = await llm_client.complete(
@@ -250,10 +264,19 @@ class JobService:
                 ],
                 config_store.config.generation,
                 temperature=0.1,
-                max_tokens=500,
+                # Reasoning-модели половину бюджета тратят на <think>, и при
+                # 500 токенах ответа просто не остаётся (finish_reason=length).
+                max_tokens=1200,
             )
         except LLMError as exc:
-            self.last_error = f"LLM: {exc}"
+            self._llm_failures += 1
+            # Это не поломка разбора: объявление всё равно разобрано регулярками,
+            # поэтому в плашку идёт спокойный счётчик, а не тревожная ошибка.
+            print(f"[jobs] LLM не помогла ({self._llm_failures}): {exc}", flush=True)
+            if self._llm_failures >= self.LLM_STRIKES and not self._llm_off_for_batch:
+                self._llm_off_for_batch = True
+                print("[jobs] отключаю модель до конца пачки, разбираю регулярками", flush=True)
+                hub.publish("jobs.llm_off", {"failures": self._llm_failures, "reason": str(exc)})
             return rules
         return merge(rules, parse_llm_response(raw))
 

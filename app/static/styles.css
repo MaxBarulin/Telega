@@ -464,3 +464,4 @@ textarea { resize: vertical; width: 100%; }
   overflow: hidden;
 }
 .progress-fill { display: block; height: 100%; background: var(--accent); transition: width .3s; }
+.status-muted { color: var(--muted); }
