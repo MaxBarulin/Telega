@@ -31,6 +31,7 @@ class JobService:
         self.last_error: Optional[str] = None
         self._queue: asyncio.Queue = asyncio.Queue()
         self._worker: Optional[asyncio.Task] = None
+        self._retry_task: Optional[asyncio.Task] = None
         self._busy = False
 
     # ---------- жизненный цикл ----------
@@ -46,9 +47,11 @@ class JobService:
         await self.resolve_sources()
 
     async def stop(self) -> None:
-        if self._worker and not self._worker.done():
-            self._worker.cancel()
+        for task in (self._worker, self._retry_task):
+            if task and not task.done():
+                task.cancel()
         self._worker = None
+        self._retry_task = None
         self.store.save()
         await geocoder.aclose()
 
@@ -62,6 +65,7 @@ class JobService:
             "sources": list(self.sources.values()),
             "configured_sources": cfg.sources,
             "total": len(self.store.all()),
+            "without_geo": sum(1 for job in self.store.all() if job.get("lat") is None),
             "queued": self._queue.qsize(),
             "busy": self._busy,
             "geocache": geocoder.cache_size,
@@ -162,6 +166,28 @@ class JobService:
                 if self._queue.empty():
                     self.store.save()
                     hub.publish("jobs.status", self.status())
+                    # Пачка разобрана — добираем адреса, по которым Nominatim
+                    # отказал из-за лимита.
+                    if self._retry_task is None or self._retry_task.done():
+                        self._retry_task = asyncio.create_task(self._retry_later())
+
+    async def _retry_later(self, delay: float = 20.0) -> None:
+        try:
+            await asyncio.sleep(delay)
+            missing = [
+                job for job in self.store.all()
+                if job.get("lat") is None and (job.get("address") or job.get("metro"))
+            ]
+            if missing:
+                # Ограничение, чтобы фоновый проход не растянулся на десятки минут:
+                # адреса, найденные ранее, берутся из кэша и запросов не тратят.
+                result = await self.geocode_missing(limit=25)
+                print(f"[jobs] догеокодировано {result['fixed']} из {result['checked']}", flush=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(f"[jobs] повторное геокодирование: {exc}", flush=True)
+
 
     async def _process(self, message: Dict[str, Any], info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         cfg = config_store.config.jobs
@@ -260,6 +286,37 @@ class JobService:
         job.update(geo)
         return job
 
+    async def geocode_missing(self, limit: int = 60) -> Dict[str, Any]:
+        """
+        Повторная попытка для объявлений без координат.
+
+        Nominatim при пакетном разборе отвечает 429, и объявление остаётся без
+        метки, хотя адрес нормальный. Здесь такие адреса спрашиваются заново —
+        отрицательный кэш к этому моменту либо протух, либо был ошибкой связи.
+        """
+        pending = [
+            job for job in self.store.all()
+            if job.get("lat") is None and (job.get("address") or job.get("metro"))
+        ][:limit]
+
+        fixed = 0
+        for job in pending:
+            if job.get("geo_status") == "error":
+                geocoder.forget_all(job.get("metro"), job.get("address"))
+            geo = await geocoder.resolve(job.get("metro"), job.get("address"))
+            if geo["geo_status"] == "ok":
+                job.update(geo)
+                fixed += 1
+                hub.publish("job", job)
+            elif job.get("geo_status") != geo["geo_status"]:
+                job["geo_status"] = geo["geo_status"]
+
+        if fixed:
+            self.store.save()
+        hub.publish("jobs.status", self.status())
+        return {"checked": len(pending), "fixed": fixed}
+
+
     # ---------- ручные операции ----------
 
     async def reparse(self, job_id: str) -> Optional[Dict[str, Any]]:
@@ -278,8 +335,10 @@ class JobService:
             "sender_name": job.get("author"),
             "sender_username": (job.get("author_contact") or "@").lstrip("@") or None,
         }
-        if job.get("geo_query"):
-            geocoder.forget(job["geo_query"])
+        # Чистим все варианты запроса, а не только удачный: у объявления
+        # без метки geo_query пустой, и «перечитать» упиралось в тот же
+        # отрицательный ответ в кэше.
+        geocoder.forget_all(job.get("metro"), job.get("address"))
         updated = await self._process(message, info)
         if updated:
             self.store.save()
