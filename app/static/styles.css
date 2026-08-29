@@ -449,3 +449,18 @@ textarea { resize: vertical; width: 100%; }
   border-color: rgba(233, 185, 73, .45);
   background: rgba(233, 185, 73, .1);
 }
+
+/* плашка состояния разбора */
+#jobs-status { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; text-transform: none; letter-spacing: 0; }
+.status-warn { color: var(--amber); }
+.status-sources { border-bottom: 1px dotted var(--border); cursor: help; }
+.status-progress { color: var(--accent); }
+.progress-track {
+  display: inline-block;
+  width: 90px; height: 4px;
+  margin-left: 8px;
+  background: var(--bg-elevated);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.progress-fill { display: block; height: 100%; background: var(--accent); transition: width .3s; }

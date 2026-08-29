@@ -60,14 +60,46 @@ function applyJobsStatus(status) {
   $('jobs-geocode').checked = status.geocode;
   $('jobs-sources').value = (status.configured_sources || []).join(', ');
 
-  const parts = [`${status.total} объявлений`];
-  if (status.without_geo) parts.push(`без метки ${status.without_geo}`);
-  if (status.queued) parts.push(`в очереди ${status.queued}`);
-  if (status.busy) parts.push('разбираю…');
-  const names = (status.sources || []).map((s) => s.title).join(', ');
-  if (names) parts.push(names);
-  if (status.last_error) parts.push(`⚠ ${status.last_error}`);
-  $('jobs-status').textContent = parts.join(' · ');
+  const bar = $('jobs-status');
+  bar.textContent = '';
+
+  const add = (text, className, title) => {
+    const node = document.createElement('span');
+    node.textContent = text;
+    if (className) node.className = className;
+    if (title) node.title = title;
+    bar.appendChild(node);
+    return node;
+  };
+
+  add(`${status.total} ${plural(status.total, 'объявление', 'объявления', 'объявлений')}`);
+  if (status.without_geo) {
+    add(` · ${status.without_geo} без метки`, 'status-warn',
+        'Адрес не удалось найти на карте — фильтр «без метки» покажет только их');
+  }
+
+  // Названия каналов раньше занимали всю строку — теперь их видно в подсказке.
+  const sources = status.sources || [];
+  if (sources.length) {
+    add(` · ${sources.length} ${plural(sources.length, 'источник', 'источника', 'источников')}`,
+        'status-sources', sources.map((s) => s.title).join('\n'));
+  }
+
+  if (status.batch_total) {
+    const done = status.batch_done || 0;
+    add(` · разобрано ${done} из ${status.batch_total}`, 'status-progress');
+    const track = document.createElement('span');
+    track.className = 'progress-track';
+    const fill = document.createElement('span');
+    fill.className = 'progress-fill';
+    fill.style.width = `${Math.min(100, Math.round((100 * done) / status.batch_total))}%`;
+    track.appendChild(fill);
+    bar.appendChild(track);
+  } else if (status.queued) {
+    add(` · в очереди ${status.queued}`, 'status-progress');
+  }
+
+  if (status.last_error) add(` · ⚠ ${status.last_error}`, 'status-warn');
 }
 
 /* ---------- отрисовка ---------- */
@@ -307,6 +339,15 @@ function handleJobEvent(event) {
     return true;
   }
   if (event.type === 'jobs.status') { applyJobsStatus(event.data); return true; }
+  if (event.type === 'jobs.cleared') { jobsState.items = []; renderJobs(); return true; }
+  if (event.type === 'jobs.done') {
+    const { processed, added } = event.data;
+    toast(added
+      ? `Разбор закончен: ${processed} ${plural(processed, 'сообщение', 'сообщения', 'сообщений')}, новых объявлений ${added}`
+      : `Разбор закончен: ${processed} ${plural(processed, 'сообщение', 'сообщения', 'сообщений')}, новых объявлений нет`, 'ok');
+    loadJobs();
+    return true;
+  }
   return false;
 }
 
@@ -335,6 +376,21 @@ function initJobs() {
   };
 
   $('jobs-refresh').onclick = refreshJobs;
+  $('jobs-clear').onclick = async () => {
+    const count = (jobsState.status && jobsState.status.total) || jobsState.items.length;
+    if (!count) return;
+    if (!confirm(`Убрать из ленты ${count} ${plural(count, 'объявление', 'объявления', 'объявлений')}?
+`
+      + 'Сообщения в Telegram останутся — по «Обновить» лента наберётся заново.')) return;
+    try {
+      const result = await api('DELETE', '/api/jobs');
+      jobsState.items = [];
+      renderJobs();
+      toast(`Лента очищена: убрано ${result.removed}`, 'ok');
+      await loadJobs();
+    } catch (error) { toast(error.message, 'error'); }
+  };
+
   $('jobs-geocode-missing').onclick = async () => {
     const button = $('jobs-geocode-missing');
     button.disabled = true;
