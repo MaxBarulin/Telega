@@ -82,7 +82,7 @@ class JobService:
             "batch_added": self._batch_added,
             "llm_failures": self._llm_failures,
             "llm_off_for_batch": self._llm_off_for_batch,
-            "refresh_on_start": cfg.refresh_on_start,
+            "auto_collect": cfg.auto_collect,
             "geocache": geocoder.cache_size,
             "last_error": self.last_error,
         }
@@ -145,7 +145,9 @@ class JobService:
 
     async def handle_message(self, payload: Dict[str, Any]) -> None:
         """Новое сообщение из Telegram (подписка на события)."""
-        if not config_store.config.jobs.enabled:
+        cfg = config_store.config.jobs
+        # Слежение выключено — новые сообщения не разбираем, ждём «Обновить».
+        if not cfg.enabled or not cfg.auto_collect:
             return
         info = self.sources.get(payload.get("chat_id") or "")
         if info is None:

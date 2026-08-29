@@ -176,9 +176,10 @@ class JobsConfig(BaseModel):
     limit: int = 20
     use_llm: bool = True
     geocode: bool = True
-    # Разбирать последние N сообщений сразу при запуске приложения.
-    # Выключите, если не хотите запросов к платной модели без вашей команды.
-    refresh_on_start: bool = True
+    # Следить за чатами: разобрать последние N сообщений при запуске и
+    # разбирать новые сообщения по мере их появления. Выключено — сбор
+    # идёт только по кнопке «Обновить».
+    auto_collect: bool = True
     keep: int = 500
     min_text_length: int = 40
 
@@ -238,6 +239,12 @@ class ConfigStore:
         except Exception as exc:  # повреждённый файл не должен ронять запуск
             print(f"[config] не удалось прочитать {self.path}: {exc}. Беру значения по умолчанию.")
             return AppConfig()
+
+        # Настройка переехала с refresh_on_start на auto_collect: переносим
+        # сохранённое значение, чтобы выбор пользователя не сбросился.
+        legacy = raw.get("jobs", {}).get("refresh_on_start")
+        if legacy is not None and "auto_collect" not in raw.get("jobs", {}):
+            config.jobs.auto_collect = bool(legacy)
 
         # Гарантируем наличие встроенных провайдеров и подтягиваем ключи из .env,
         # если в файле они пустые.
