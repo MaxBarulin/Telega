@@ -176,6 +176,9 @@ class JobsConfig(BaseModel):
     limit: int = 20
     use_llm: bool = True
     geocode: bool = True
+    # Разбирать последние N сообщений сразу при запуске приложения.
+    # Выключите, если не хотите запросов к платной модели без вашей команды.
+    refresh_on_start: bool = True
     keep: int = 500
     min_text_length: int = 40
 

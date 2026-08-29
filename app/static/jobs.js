@@ -58,6 +58,7 @@ function applyJobsStatus(status) {
   $('jobs-limit').value = String(status.limit);
   $('jobs-use-llm').checked = status.use_llm;
   $('jobs-geocode').checked = status.geocode;
+  $('jobs-on-start').checked = status.refresh_on_start !== false;
   $('jobs-sources').value = (status.configured_sources || []).join(', ');
 
   const bar = $('jobs-status');
@@ -99,6 +100,13 @@ function applyJobsStatus(status) {
     add(` · в очереди ${status.queued}`, 'status-progress');
   }
 
+  if (status.llm_failures) {
+    // Не ошибка: объявление разобрано регулярками, просто без помощи модели.
+    add(status.llm_off_for_batch
+      ? ` · модель не отвечает, разбираю без неё`
+      : ` · без модели: ${status.llm_failures}`, 'status-muted',
+      'Модель не смогла разобрать объявление — оно разобрано регулярками');
+  }
   if (status.last_error) add(` · ⚠ ${status.last_error}`, 'status-warn');
 }
 
@@ -340,6 +348,12 @@ function handleJobEvent(event) {
   }
   if (event.type === 'jobs.status') { applyJobsStatus(event.data); return true; }
   if (event.type === 'jobs.cleared') { jobsState.items = []; renderJobs(); return true; }
+  if (event.type === 'jobs.llm_off') {
+    toast(`Модель не справляется (${event.data.failures} подряд) — дальше разбираю регулярками.
+`
+      + event.data.reason, 'error');
+    return true;
+  }
   if (event.type === 'jobs.done') {
     const { processed, added } = event.data;
     toast(added
@@ -436,6 +450,7 @@ function initJobs() {
   };
   $('jobs-use-llm').onchange = (event) => patch({ use_llm: event.target.checked });
   $('jobs-geocode').onchange = (event) => patch({ geocode: event.target.checked });
+  $('jobs-on-start').onchange = (event) => patch({ refresh_on_start: event.target.checked });
   $('jobs-limit').onchange = (event) => patch({ limit: Number(event.target.value) });
   $('jobs-sources-save').onclick = () => patch({
     sources: $('jobs-sources').value.split(',').map((s) => s.trim()).filter(Boolean),
