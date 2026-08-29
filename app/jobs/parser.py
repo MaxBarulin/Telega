@@ -55,18 +55,203 @@ DURATION_RE = re.compile(
 
 # ---------- место ----------
 
+# В объявлениях часто markdown: «*Адрес:* ул. Народная д.2»
+MARKDOWN_RE = re.compile(r"[*_`]+")
+
 METRO_RE = re.compile(
-    r"(?:^|[\s(])(?:м\.|метро|Ⓜ|Ⓜ|\U0001F687|\U0001F689)️?\s*[:\-]?\s*([А-ЯЁ][А-Яа-яЁё\- ]{2,28})",
-    re.IGNORECASE | re.MULTILINE,
+    # ️ — вариационный селектор: «Ⓜ️Девяткино» это Ⓜ + невидимый символ,
+    # без него станция после эмодзи не находилась.
+    r"(?:^|[\s(\[])(?:м\.|М\.|метро|Метро|МЕТРО|Ⓜ|🚇|🚉)️?\s*[:\-–]?\s*[«\"']?"
+    r"([А-ЯЁ][А-Яа-яЁё\- ]{2,28})",
+    re.MULTILINE,
 )
-ADDRESS_HINT_RE = re.compile(
-    r"(наб\.|набережн\w+|ул\.|улиц\w+|пр\.|проспект\w*|проезд\w*|шоссе|переул\w*|бульвар\w*|"
-    r"линия|д\.\s*\d|корп\w*|ЖК\s+[А-ЯЁ])",
+# Хвосты, которые прилипают к названию станции: «Адмиралтейская СЕГОДНЯ»
+METRO_TAIL = {
+    "сегодня", "завтра", "срочно", "утром", "днем", "днём", "вечером", "ночью",
+    "нужен", "нужны", "нужно", "требуется", "нужeн", "и", "или", "рядом", "мин",
+}
+
+PLACE_LABEL_RE = re.compile(
+    # Метка бывает не в начале строки: «⭐ Адрес: Казанская 48», «*Адрес:* ...»
+    r"(?:^|[\s\W])(?:адрес|место|локация|точка)\s*[:\-–]\s*(.+)$", re.IGNORECASE
+)
+INLINE_LABEL_RE = re.compile(r"по\s+адресу\s*[:\-–]?\s*(.+)$", re.IGNORECASE)
+
+STREET_RE = re.compile(
+    r"(?:^|\W)(ул\.|ул\b|улиц\w*|просп\w*|пр-?кт|пр\.|проспект\w*|наб\.|набережн\w*|"
+    r"шоссе|ш\.|проезд\w*|переул\w*|пер\.|бульвар\w*|б-р|линия|аллея|тупик|"
+    r"площад\w*|пл\.)(?:\W|$)",
     re.IGNORECASE,
 )
-ADDRESS_LABEL_RE = re.compile(r"^\s*адрес\s*[:\-]\s*(.+)$", re.IGNORECASE | re.MULTILINE)
-# «Пражская 37к3», «Октябрьская наб. 50»
-HOUSE_RE = re.compile(r"[А-ЯЁ][А-Яа-яЁё\-]+(?:\s+[А-Яа-яЁё\-\.]+){0,3}\s+\d+[а-яА-Я]?(?:\s*к\s*\d+)?")
+POI_RE = re.compile(
+    r"(?:^|\W)(ЖК|ТЦ|ТРК|ТРЦ|БЦ|МФК|вокзал\w*|станц\w+|посёлок|поселок|пос\.|дер\.|деревн\w+|"
+    # «склад» и «порт» в описании работы встречаются чаще, чем в адресе.
+    r"мкр|микрорайон|промзона)(?:\W|$)",
+    re.IGNORECASE,
+)
+# «Пражская 37к3», «Пискарёвский 165к3», «Казанская 48».
+# (?![:.]\d) — чтобы «Завтра 10:30» не сошло за номер дома.
+HOUSE_RE = re.compile(
+    r"[А-ЯЁ][А-Яа-яЁё\-]{2,}(?:\s+[А-Яа-яЁё\-\.]+){0,3}\s+(?:д\.?\s*)?\d+(?![:.]\d)\s*[а-яА-Я]?(?:\s*к\.?\s*\d+)?"
+)
+# Строки, которые адресом быть не могут
+# Строки, которые адресом быть не могут: требования, оплата, описание задачи
+NOT_ADDRESS_RE = re.compile(
+    r"(срочно|кто\s+рядом|чел\b|человек|людей|нужн\w+|требу\w+|оплат\w+|руб|₽|смена|смены|"
+    r"ставка|график|пишите|писать|в\s+лс|звони|опозда\w+|трезв\w+|паспорт|возьм\w+|"
+    r"электричк\w*|автобус\w*|добира\w+|ехать|выплат\w+|температур\w+|количество|"
+    r"разгрузк\w*|погрузк\w*|уборк\w*|демонтаж\w*|сборк\w*|работы|часов|в\s+дороге|"
+    # «Еще 4» формально похоже на «улица + дом», но это про количество людей
+    r"ещё|еще|"
+    # Месяц засчитываем только рядом с числом: «2 сентября» — дата,
+    # а «Октябрьская набережная» — обычная улица.
+    r"\d+\s+(?:январ|феврал|март|апрел|ма[йя]|июн|июл|август|сентябр|октябр|ноябр|декабр)\w*)",
+    re.IGNORECASE,
+)
+
+# Хвост после адреса: «дом 59(артикул мебель)», «Кудрово, затем Шушары», «16 г нужно 4»
+TAIL_CUT_RE = re.compile(
+    # Разделитель забирает [\s,]+, а не \s*: ведущий \s* съедал пробел,
+    # и хвост «16 г нужно 4» не обрезался.
+    r"(?:\s*\(|[\s,]+(?:затем|потом|оттуда|далее|нужно|нужен|нужны|требуется|"
+    r"сколько|это|время|на\s+такси|на\s+месте)\b).*$",
+    re.IGNORECASE,
+)
+
+
+# Пригороды и города-спутники Петербурга. В объявлениях они идут без родового
+# слова и в любом падеже, поэтому ищем по основе, а возвращаем каноническое имя.
+SUBURBS = {
+    "кудров": "Кудрово", "мурин": "Мурино", "шушар": "Шушары", "янин": "Янино",
+    "петергоф": "Петергоф", "пушкин": "Пушкин", "павловск": "Павловск",
+    "колпин": "Колпино", "сестрорецк": "Сестрорецк", "зеленогорск": "Зеленогорск",
+    "всеволожск": "Всеволожск", "гатчин": "Гатчина", "кронштадт": "Кронштадт",
+    "стрельн": "Стрельна", "токсов": "Токсово", "парголов": "Парголово",
+    "металлострой": "Металлострой", "сертолов": "Сертолово", "кузьмолов": "Кузьмолово",
+    "красное сел": "Красное Село", "новоселье": "Новоселье", "бугры": "Бугры",
+    "янино-1": "Янино-1", "отрадное": "Отрадное", "разметелево": "Разметелево",
+}
+SUBURB_RE = re.compile(
+    r"(?<![А-Яа-яЁё])(" + "|".join(sorted(SUBURBS, key=len, reverse=True)) + r")[а-яё]{0,3}(?![А-Яа-яЁё])",
+    re.IGNORECASE,
+)
+
+
+def find_suburb(text: str) -> Optional[str]:
+    """«в Зеленогорске», «Срочно Кудрово» -> каноническое название."""
+    match = SUBURB_RE.search(text)
+    if not match:
+        return None
+    return SUBURBS[match.group(1).lower()]
+
+
+def clean_markup(line: str) -> str:
+    return MARKDOWN_RE.sub("", line).strip()
+
+
+def extract_metro(text: str) -> Optional[str]:
+    match = METRO_RE.search(clean_markup(text))
+    if not match:
+        return None
+    station = match.group(1)
+    # Обрезаем по кавычке, скобке, вертикальной черте
+    station = re.split(r"[»\"'|(),.;]", station)[0].strip()
+
+    words = station.split()
+    while words and words[-1].lower().strip(".,") in METRO_TAIL:
+        words.pop()
+    station = " ".join(words).strip(" -–")
+    return station if len(station) >= 3 else None
+
+
+def tidy_address(candidate: str, metro: Optional[str]) -> Optional[str]:
+    value = clean_markup(candidate)
+    value = TAIL_CUT_RE.sub("", value)
+    value = re.sub(r"^\W+", "", value)
+    # Убираем упоминание метро — станция хранится отдельно
+    value = METRO_RE.sub(" ", " " + value)
+    if metro:
+        value = re.sub(re.escape(metro), " ", value, flags=re.IGNORECASE)
+    value = re.sub(r"\b(?:м\.|метро)\b", " ", value, flags=re.IGNORECASE)
+    value = re.sub(r"[^\w\s.,/№-]+$", "", value)  # хвостовые эмодзи и значки
+    value = re.sub(r"\s{2,}", " ", value).strip(" ,.;:|-–—/")
+
+    if len(value) < 5 or not re.search(r"[А-Яа-яЁё]{3}", value):
+        return None
+    return value
+
+
+def score_candidate(line: str, labelled: bool) -> int:
+    score = 0
+    if labelled:
+        score += 100
+    if STREET_RE.search(line):
+        score += 60
+    if POI_RE.search(line):
+        score += 45
+    if SUBURB_RE.search(line):
+        score += 45
+    if HOUSE_RE.search(line):
+        score += 30
+    if re.search(r"\d", line):
+        score += 5
+    if NOT_ADDRESS_RE.search(line) and not labelled:
+        score -= 90
+    if not labelled and (RANGE_RE.search(line) or ARRIVE_RE.search(line) or DAY_RE.search(line)):
+        score -= 40  # «Завтра 10:30 один с ремнем» — это про время, а не про адрес
+    if len(line) > 90:
+        score -= 25
+    return score
+
+
+# Ниже порога кандидат — случайное совпадение, а не адрес.
+MIN_PLACE_SCORE = 30
+
+
+def extract_place(text: str) -> Dict[str, Any]:
+    """
+    Ищем адрес среди строк объявления.
+
+    Не «первая подходящая строка», а лучшая по сумме признаков: явная метка
+    «Адрес:» весит больше родового слова улицы, а строки вроде «Срочно кто
+    рядом к 11:00» отбрасываются, хотя формально похожи на «улица + номер».
+    """
+    result: Dict[str, Any] = {}
+    metro = extract_metro(text)
+    if metro:
+        result["metro"] = metro
+
+    best_score, best_value = 0, None
+    for raw in _lines(text):
+        line = clean_markup(raw)
+        if not line:
+            continue
+
+        label = PLACE_LABEL_RE.search(line) or INLINE_LABEL_RE.search(line)
+        candidate = label.group(1).strip() if label else line
+
+        score = score_candidate(candidate, bool(label))
+        if score < MIN_PLACE_SCORE:
+            continue
+
+        value = tidy_address(candidate, metro)
+        if not value:
+            continue
+        if score > best_score:
+            best_score, best_value = score, value
+
+    if best_value:
+        result["address"] = best_value
+    elif not metro:
+        # Улицы нет, но упомянут пригород — этого хватит, чтобы поставить метку.
+        suburb = find_suburb(text)
+        if suburb:
+            result["address"] = suburb
+
+    place = ", ".join(part for part in (result.get("metro"), result.get("address")) if part)
+    if place:
+        result["place"] = place
+    return result
 
 # ---------- прочее ----------
 
@@ -214,64 +399,6 @@ def extract_time(text: str) -> Dict[str, Any]:
     return result
 
 
-def extract_place(text: str) -> Dict[str, Any]:
-    result: Dict[str, Any] = {}
-
-    metro = METRO_RE.search(text)
-    if metro:
-        station = metro.group(1).strip(" .,:;")
-        station = re.split(r"\s{2,}|\s\|", station)[0].strip()
-        # «Метро Московская» -> «Московская»; хвост вроде «наб» отсекаем
-        if station:
-            result["metro"] = station
-
-    labeled = ADDRESS_LABEL_RE.search(text)
-    if labeled:
-        result["address"] = labeled.group(1).strip()
-    else:
-        for line in _lines(text):
-            if not ADDRESS_HINT_RE.search(line):
-                continue
-            if PAY_LINE_RE.search(line):
-                continue
-            cleaned = re.sub(r"^\W+", "", line).strip()
-            cleaned = METRO_RE.sub("", cleaned).strip(" ,.|")
-            if cleaned:
-                result["address"] = cleaned
-                break
-        else:
-            # Ни улицы, ни «адрес:» — ищем «Название 12к3» в первых строках.
-            for line in _lines(text)[:6]:
-                if PAY_LINE_RE.search(line) or DAY_RE.search(line) or RANGE_RE.search(line):
-                    continue
-                if USERNAME_RE.search(line) or PHONE_RE.search(line):
-                    continue
-                house = HOUSE_RE.search(line)
-                if house:
-                    result["address"] = house.group(0).strip()
-                    break
-
-    result["address"] = _dedupe_address(result.get("address"), result.get("metro"))
-    if not result["address"]:
-        result.pop("address")
-
-    place = ", ".join(part for part in (result.get("metro"), result.get("address")) if part)
-    if place:
-        result["place"] = place
-    return result
-
-
-def _dedupe_address(address: Optional[str], metro: Optional[str]) -> Optional[str]:
-    """«Ⓜ️ Девяткино | ЖК Левитан» -> «ЖК Левитан»: станция уже вынесена отдельно."""
-    if not address:
-        return None
-    cleaned = address
-    if metro:
-        cleaned = re.sub(re.escape(metro), "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"^[\s|,;·\-–—]+|[\s|,;·\-–—]+$", "", cleaned)
-    return cleaned or None
-
-
 def extract_people(text: str) -> Optional[int]:
     for match in PEOPLE_RE.finditer(text):
         count = int(match.group(1))
@@ -286,7 +413,7 @@ def build_summary(text: str) -> Optional[str]:
     for line in _lines(text):
         if len(line) < 12:
             continue
-        if PAY_LINE_RE.search(line) or METRO_RE.search(line) or ADDRESS_LABEL_RE.match(line):
+        if PAY_LINE_RE.search(line) or METRO_RE.search(line) or PLACE_LABEL_RE.match(line):
             continue
         if USERNAME_RE.search(line) or PHONE_RE.search(line):
             continue
