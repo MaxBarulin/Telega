@@ -22,7 +22,7 @@ class JobsSettingsUpdate(BaseModel):
     limit: Optional[int] = Field(default=None, ge=1, le=200)
     use_llm: Optional[bool] = None
     geocode: Optional[bool] = None
-    refresh_on_start: Optional[bool] = None
+    auto_collect: Optional[bool] = None
     keep: Optional[int] = Field(default=None, ge=50, le=5000)
 
 
@@ -104,6 +104,12 @@ async def update_settings(request: JobsSettingsUpdate):
         await jobs.resolve_sources()
     if changes.get("enabled"):
         await jobs.start()
+    if changes.get("auto_collect"):
+        # Включили слежение — сразу подбираем то, что вышло, пока оно было выключено.
+        try:
+            await jobs.refresh()
+        except Exception as exc:
+            jobs.last_error = str(exc)
 
     hub.publish("jobs.status", jobs.status())
     return jobs.status()

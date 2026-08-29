@@ -43,8 +43,8 @@ async def _preload_dialogs() -> None:
         return
     try:
         await jobs.start()
-        if not config.refresh_on_start:
-            log(f"🧰 Подработки: {len(jobs.sources)} источников, разбор при запуске выключен")
+        if not config.auto_collect:
+            log(f"🧰 Подработки: {len(jobs.sources)} источников, слежение выключено — ждём «Обновить»")
             return
         result = await jobs.refresh()
         log(f"🧰 Подработки: источников {result['sources']}, в разбор ушло {result['queued']} сообщений")
