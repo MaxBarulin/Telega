@@ -211,13 +211,16 @@
       <label>Температура<input id="gen-temperature" type="number" step="0.05" min="0" max="2"></label>
       <label>top_p<input id="gen-top-p" type="number" step="0.05" min="0" max="1"></label>
       <label>max_tokens<input id="gen-max-tokens" type="number" step="16" min="16"></label>
-      <label>Глубина истории<input id="gen-history" type="number" min="1" max="200"></label>
+      <label title="Сколько последних сообщений отдавать модели. 30-40 достаточно: длинная история из коротких «ок» и «ага» только зашумляет контекст">Глубина истории<input id="gen-history" type="number" min="1" max="200"></label>
       <label>Таймаут, с<input id="gen-timeout" type="number" min="5" max="900"></label>
       <label class="checkbox"><input id="gen-strip" type="checkbox"> Вырезать &lt;think&gt;</label>
     </div>
     <label class="block">Системный промпт
       <textarea id="gen-prompt" rows="7"></textarea>
     </label>
+    <p class="muted">Промпт должен описывать задачу, а не только манеру: «отвечай в стиле…»
+      без слов «ответь на последнее сообщение» уводит модель в сторону.
+      <button id="btn-default-prompt" class="link-button">вернуть стандартный</button></p>
 
     <h3>Поведение</h3>
     <div class="grid-form">
