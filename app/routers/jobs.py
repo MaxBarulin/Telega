@@ -22,6 +22,7 @@ class JobsSettingsUpdate(BaseModel):
     limit: Optional[int] = Field(default=None, ge=1, le=200)
     use_llm: Optional[bool] = None
     geocode: Optional[bool] = None
+    refresh_on_start: Optional[bool] = None
     keep: Optional[int] = Field(default=None, ge=50, le=5000)
 
 
