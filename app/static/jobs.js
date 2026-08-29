@@ -6,6 +6,7 @@ const jobsState = {
   activeId: null,
   filter: '',
   minPay: 0,
+  todayOnly: false,
   onlyGeo: false,
   noGeo: false,
   withContact: false,
@@ -19,6 +20,7 @@ async function loadJobs() {
   const params = new URLSearchParams({ limit: '300' });
   if (jobsState.filter) params.set('query', jobsState.filter);
   if (jobsState.minPay) params.set('min_pay', String(jobsState.minPay));
+  if (jobsState.todayOnly) params.set('today', '1');
   if (jobsState.onlyGeo) params.set('only_geo', '1');
   if (jobsState.noGeo) params.set('no_geo', '1');
   if (jobsState.withContact) params.set('with_contact', '1');
@@ -70,9 +72,31 @@ function applyJobsStatus(status) {
 
 /* ---------- отрисовка ---------- */
 
+// Время публикации в миллисекундах. Date.parse понимает и «...+00:00»,
+// и дату без пояса, поэтому порядок не зависит от формата.
+function jobTime(job) {
+  const stamp = Date.parse(job && job.date);
+  return Number.isNaN(stamp) ? 0 : stamp;
+}
+
+function isToday(iso) {
+  const stamp = Date.parse(iso);
+  if (Number.isNaN(stamp)) return true;
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  return stamp >= start.getTime();
+}
+
+function sortJobs(items) {
+  return items.sort((a, b) => jobTime(b) - jobTime(a) || (b.message_id || 0) - (a.message_id || 0));
+}
+
 function renderJobs() {
   const list = $('jobs-list');
   list.textContent = '';
+  // Сортируем перед каждой отрисовкой: список приходит и из ответа сервера,
+  // и по одному объявлению из живых событий, и перемешать его не должно.
+  sortJobs(jobsState.items);
 
   if (!jobsState.items.length) {
     const empty = document.createElement('div');
@@ -128,6 +152,7 @@ function jobCard(job) {
   const time = document.createElement('span');
   time.className = 'job-time';
   time.textContent = formatTime(job.date);
+  time.title = `Опубликовано: ${formatFullTime(job.date)}`;
   head.append(author, time);
 
   const badges = document.createElement('div');
@@ -138,6 +163,7 @@ function jobCard(job) {
   if (job.duration) badges.appendChild(badge(`📆 ${job.duration}`));
   if (job.schedule) badges.appendChild(badge(`🗓 ${job.schedule}`));
   if (job.people) badges.appendChild(badge(`👥 ${job.people}`));
+  if (!isToday(job.date)) badges.appendChild(badge('вчера и раньше', 'muted'));
 
   const place = document.createElement('div');
   place.className = 'job-place';
@@ -270,7 +296,6 @@ function upsertJob(job) {
   const index = jobsState.items.findIndex((item) => item.id === job.id);
   if (index >= 0) jobsState.items[index] = job;
   else jobsState.items.unshift(job);
-  jobsState.items.sort((a, b) => String(b.date).localeCompare(String(a.date)));
   renderJobs();
 }
 
@@ -301,6 +326,9 @@ function switchTab(tab) {
 }
 
 function initJobs() {
+  jobsState.todayOnly = localStorage.getItem('jobsTodayOnly') === '1';
+  $('jobs-today').checked = jobsState.todayOnly;
+
   $('tabs').onclick = (event) => {
     const button = event.target.closest('.tab');
     if (button) switchTab(button.dataset.tab);
@@ -328,6 +356,11 @@ function initJobs() {
     jobsState.searchTimer = setTimeout(loadJobs, 250);
   };
   $('jobs-min-pay').onchange = (event) => { jobsState.minPay = Number(event.target.value) || 0; loadJobs(); };
+  $('jobs-today').onchange = (event) => {
+    jobsState.todayOnly = event.target.checked;
+    localStorage.setItem('jobsTodayOnly', jobsState.todayOnly ? '1' : '');
+    loadJobs();
+  };
   $('jobs-only-geo').onchange = (event) => {
     jobsState.onlyGeo = event.target.checked;
     if (jobsState.onlyGeo) { jobsState.noGeo = false; $('jobs-no-geo').checked = false; }
