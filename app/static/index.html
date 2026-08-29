@@ -12,6 +12,10 @@
 <div id="app" class="app hidden">
   <header class="topbar">
     <div class="brand">🤖 Telegram LLM Bridge</div>
+    <div id="tabs" class="tabs">
+      <button class="tab active" data-tab="chats">Чаты</button>
+      <button class="tab" data-tab="jobs">Подработки</button>
+    </div>
     <div class="topbar-right">
       <span id="tg-status" class="pill pill-muted">Telegram: …</span>
       <label class="provider-switch">
@@ -23,7 +27,7 @@
     </div>
   </header>
 
-  <main class="layout">
+  <main id="view-chats" class="layout">
     <aside class="sidebar">
       <div class="sidebar-head">
         <input id="chat-search" type="search" placeholder="Поиск чата…" autocomplete="off">
@@ -87,6 +91,58 @@
           </div>
         </div>
       </div>
+    </section>
+  </main>
+
+  <main id="view-jobs" class="jobs-layout hidden">
+    <section class="jobs-side">
+      <div class="jobs-toolbar">
+        <label class="inline">Последних сообщений
+          <select id="jobs-limit">
+            <option value="10">10</option>
+            <option value="20" selected>20</option>
+            <option value="50">50</option>
+          </select>
+        </label>
+        <button id="jobs-refresh" class="btn btn-primary">Обновить</button>
+      </div>
+
+      <div class="jobs-filters">
+        <input id="jobs-search" type="search" placeholder="Поиск: грузчик, Девяткино, 4000…" autocomplete="off">
+        <label class="inline">от
+          <select id="jobs-min-pay">
+            <option value="0">любая оплата</option>
+            <option value="2000">2000 ₽</option>
+            <option value="3000">3000 ₽</option>
+            <option value="4000">4000 ₽</option>
+            <option value="5000">5000 ₽</option>
+          </select>
+        </label>
+        <label class="checkbox"><input id="jobs-only-geo" type="checkbox"> только на карте</label>
+        <label class="checkbox"><input id="jobs-with-contact" type="checkbox"> есть контакт</label>
+      </div>
+
+      <div id="jobs-status" class="list-note"></div>
+      <div id="jobs-list" class="jobs-list"></div>
+
+      <details class="jobs-settings">
+        <summary>Источники и разбор</summary>
+        <div class="form-row">
+          <input id="jobs-sources" placeholder="haltura4you, ещё_канал">
+          <button id="jobs-sources-save" class="btn">Сохранить</button>
+        </div>
+        <label class="checkbox"><input id="jobs-use-llm" type="checkbox"> уточнять разбор моделью</label>
+        <label class="checkbox"><input id="jobs-geocode" type="checkbox"> искать адреса на карте</label>
+        <p class="muted">Каналы указываются через запятую: @username или id. Вы должны быть подписаны.</p>
+      </details>
+    </section>
+
+    <section class="jobs-map-pane">
+      <div class="jobs-map-head">
+        <span class="muted">Точки объявлений · OpenStreetMap</span>
+        <button id="jobs-fit" class="btn btn-ghost">Показать все</button>
+      </div>
+      <div id="jobs-map"></div>
     </section>
   </main>
 </div>
@@ -203,6 +259,8 @@
 
 <div id="toasts" class="toasts"></div>
 
+<script src="/static/map.js"></script>
 <script src="/static/app.js"></script>
+<script src="/static/jobs.js"></script>
 </body>
 </html>
